@@ -1,14 +1,13 @@
 """Idempotent consumer: duplicate Kafka deliveries are applied exactly once."""
 
 import asyncio
-import json
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+import pytest
 from aiokafka import TopicPartition
 
-from hub.consumer import EventProcessor, consume, handle_record
-from tests.conftest import make_event
+from hub.consumer import EventProcessor, MessageHandler, RetryPolicy, consume
+from tests.conftest import ForwardRecorder, Record, SleepRecorder, encoded, make_event
 
 
 async def state(pool, subject="customer:c1"):
@@ -83,15 +82,6 @@ async def test_failure_inside_transaction_leaves_no_dedup_row(pool):
 # --- Kafka loop with a fake consumer -------------------------------------------------------------------------
 
 
-@dataclass
-class Record:
-    value: bytes
-    offset: int
-    topic: str = "events.v1"
-    partition: int = 0
-    headers: list = field(default_factory=list)
-
-
 class FakeConsumer:
     """Serves records from an in-memory partition log; commit/seek behave like aiokafka."""
 
@@ -117,35 +107,42 @@ class FakeConsumer:
         self.position = offset
 
 
-def encoded(ev) -> bytes:
-    return json.dumps(ev.model_dump(mode="json")).encode()
+def handler_for(processor, forward=None) -> MessageHandler:
+    return MessageHandler(processor, forward or ForwardRecorder(), RetryPolicy(), "events.v1.retry",
+                          "events.v1.dlq", sleep=SleepRecorder())
+
+
+@pytest.fixture
+def no_jitter(monkeypatch):
+    monkeypatch.setattr("hub.consumer.random.uniform", lambda a, b: 0.0)
 
 
 async def test_redelivered_batch_after_crash_is_not_applied_twice(pool):
     """Crash after the DB commit but before the offset commit: Kafka redelivers the whole batch."""
-    p = EventProcessor(pool, "entity-sync")
+    handler = handler_for(EventProcessor(pool, "entity-sync"))
     events = [make_event(key=f"k{i}", subject=f"customer:c{i}") for i in range(3)]
     for ev in events:  # first run: processed, then "crash" (offsets never committed)
-        await handle_record(p, Record(encoded(ev), 0))
+        assert await handler.handle(Record(encoded(ev))) == "applied"
     stop = asyncio.Event()
     fake = FakeConsumer([encoded(ev) for ev in events], stop)
-    await consume(fake, p, stop, max_records=10)  # redelivery
+    await consume(fake, handler, stop, max_records=10)  # redelivery
     assert fake.committed == 3
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT sum(applied_events) FROM entity_state") == 3
 
 
-async def test_loop_with_duplicates_in_stream_commits_and_applies_once(pool):
+async def test_duplicates_and_poison_in_stream(pool):
     ev = make_event()
+    forward = ForwardRecorder()
     stop = asyncio.Event()
     fake = FakeConsumer([encoded(ev)] * 5 + [b"{not json"], stop)
-    await consume(fake, EventProcessor(pool, "entity-sync"), stop, max_records=2)
-    assert fake.committed == 6  # poison message is skipped (DLQ comes in M2)
+    await consume(fake, handler_for(EventProcessor(pool, "entity-sync"), forward), stop, max_records=2)
+    assert fake.committed == 6  # the poison message no longer blocks the partition...
+    assert [t for t, *_ in forward.sent] == ["events.v1.dlq"]  # ...and is kept in the DLQ, not dropped
     assert (await state(pool))["applied_events"] == 1
 
 
-async def test_processing_failure_rewinds_and_retries_without_loss(pool, monkeypatch):
-    monkeypatch.setattr("hub.consumer.random.uniform", lambda a, b: 0.0)  # no backoff sleep in tests
+async def test_transient_failure_is_retried_in_place(pool, no_jitter):
     calls = {"n": 0}
 
     class FlakyOnce(EventProcessor):
@@ -156,10 +153,12 @@ async def test_processing_failure_rewinds_and_retries_without_loss(pool, monkeyp
             await super()._apply(conn, event)
 
     events = [make_event(key=f"k{i}", subject=f"customer:c{i}") for i in range(3)]
+    forward = ForwardRecorder()
     stop = asyncio.Event()
     fake = FakeConsumer([encoded(ev) for ev in events], stop)
-    await consume(fake, FlakyOnce(pool, "entity-sync"), stop, max_records=10)
+    await consume(fake, handler_for(FlakyOnce(pool, "entity-sync"), forward), stop, max_records=10)
     assert fake.committed == 3
+    assert forward.sent == []
     async with pool.acquire() as conn:
         rows = await conn.fetch("SELECT subject, applied_events FROM entity_state ORDER BY subject")
     assert [(r["subject"], r["applied_events"]) for r in rows] == [
@@ -167,3 +166,25 @@ async def test_processing_failure_rewinds_and_retries_without_loss(pool, monkeyp
         ("customer:c1", 1),
         ("customer:c2", 1),
     ]
+
+
+async def test_infrastructure_error_rewinds_without_skipping(pool, no_jitter):
+    calls = {"n": 0}
+
+    class DbBlip(EventProcessor):
+        async def process(self, event):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ConnectionRefusedError("postgres down")
+            return await super().process(event)
+
+    events = [make_event(key=f"k{i}", subject=f"customer:c{i}") for i in range(3)]
+    forward = ForwardRecorder()
+    stop = asyncio.Event()
+    fake = FakeConsumer([encoded(ev) for ev in events], stop)
+    await consume(fake, handler_for(DbBlip(pool, "entity-sync"), forward), stop, max_records=10)
+    assert fake.committed == 3
+    assert forward.sent == []  # infra errors don't burn the message's retries
+    assert calls["n"] == 4  # k1 tried twice
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT sum(applied_events) FROM entity_state") == 3

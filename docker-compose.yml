@@ -7,6 +7,13 @@ x-hub: &hub
     HUB_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/hub
     HUB_KAFKA_BOOTSTRAP: kafka:9092
     OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    # Local-dev placeholders, not real secrets. Override in .env.
+    HUB_STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_local_dev_only}
+    HUB_GENERIC_WEBHOOK_SECRET: ${GENERIC_WEBHOOK_SECRET:-generic_local_dev_only}
+    HUB_ERP_URL: http://erp-mock:8080
+    # Short retry delays so the demo and the e2e tests don't wait long.
+    HUB_RETRY_BASE_S: ${HUB_RETRY_BASE_S:-1.0}
+    HUB_RETRY_MAX_REDELIVERIES: ${HUB_RETRY_MAX_REDELIVERIES:-3}
   restart: unless-stopped
 
 services:
@@ -50,6 +57,19 @@ services:
     image: jaegertracing/jaeger:2.11.0
     ports: ["16686:16686"]   # UI; OTLP 4317/4318 stay inside the network
 
+  # Mock downstream ERP with fault injection (POST localhost:8080/admin/faults)
+  erp-mock:
+    <<: *hub
+    command: ["uvicorn", "hub.erp_mock:app", "--host", "0.0.0.0", "--port", "8080"]
+    ports: ["8080:8080"]
+    environment:
+      ERP_LATENCY_MS: ${ERP_LATENCY_MS:-20}
+      ERP_FAILURE_RATE: ${ERP_FAILURE_RATE:-0}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 5s
+      retries: 20
+
   migrate:
     <<: *hub
     command: ["python", "-m", "hub.db"]
@@ -81,6 +101,7 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
       kafka: { condition: service_healthy }
+      erp-mock: { condition: service_healthy }
 
   # docker compose --profile test run --rm tests
   tests:
@@ -93,10 +114,13 @@ services:
       <<: *hub-env
       TEST_ADMIN_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/postgres
       E2E_BASE_URL: http://ingest:8000
+      E2E_ERP_URL: http://erp-mock:8080
       OTEL_SDK_DISABLED: "true"
     depends_on:
       postgres: { condition: service_healthy }
       ingest: { condition: service_healthy }
+      erp-mock: { condition: service_healthy }
+      consumer: { condition: service_started }
 
 volumes:
   pgdata:

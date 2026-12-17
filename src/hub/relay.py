@@ -26,7 +26,7 @@ from opentelemetry.trace import SpanKind
 
 from hub.config import Settings, get_settings
 from hub.db import create_pool
-from hub.kafka import ensure_topic, start_producer
+from hub.kafka import ensure_topics, start_producer
 from hub.telemetry import (
     context_from_headers,
     current_trace_headers,
@@ -150,7 +150,7 @@ async def main(settings: Settings | None = None) -> None:
         except NotImplementedError:  # Windows
             pass
 
-    await ensure_topic(settings)
+    await ensure_topics(settings)
     pool = await create_pool(settings.database_url)
     producer = await start_producer(settings)
     try:

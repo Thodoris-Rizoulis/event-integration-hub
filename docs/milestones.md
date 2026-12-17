@@ -2,7 +2,7 @@
 
 About 3-4 weeks part-time in total. Each milestone ends with something that can be demoed.
 
-## M1: Happy path with idempotency (~3-4 days)
+## M1: Happy path with idempotency (~3-4 days) ✅ done 2026-12-17
 
 FastAPI webhook ingest (async) → PostgreSQL transactional outbox → polling relay → Kafka → one idempotent
 async consumer that keeps an `entity_state` projection.
@@ -15,7 +15,7 @@ async consumer that keeps an `entity_state` projection.
 
 **Demo:** post the same Stripe event 5 times → one outbox row, one applied update, one trace per delivery.
 
-## M2: Retries, DLQ, downstream (~3-4 days)
+## M2: Retries, DLQ, downstream (~3-4 days) ✅ done 2026-12-17
 
 - Consumer retries with exponential backoff + jitter, bounded; retry topic and `events.v1.dlq` topic with the error
   and attempt count in headers.
@@ -25,6 +25,9 @@ async consumer that keeps an `entity_state` projection.
 - Webhook signature verification (Stripe-style HMAC with timestamp tolerance).
 
 **Demo:** a poison message ends in the DLQ while the partition keeps moving; replay after the fix.
+
+Built as planned, plus: failure classes (poison / permanent / transient / infrastructure, see design.md), retries
+and dead letters stay in the event's trace, `python -m hub.send` to sign test webhooks.
 
 ## M3: Real sources and backpressure (~3-4 days)
 

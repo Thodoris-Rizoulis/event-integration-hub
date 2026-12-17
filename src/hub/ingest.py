@@ -1,5 +1,6 @@
 """Webhook ingest: FastAPI (async). Writes raw webhook + outbox event in one transaction, then answers."""
 
+import json
 import logging
 from contextlib import asynccontextmanager
 
@@ -7,9 +8,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from opentelemetry import trace
 
+from hub.config import get_settings
 from hub.db import create_pool
 from hub.events import NORMALIZERS, InvalidWebhook
 from hub.outbox import record_webhook
+from hub.signing import DEFAULT_TOLERANCE_S, SIGNATURE_HEADERS, InvalidSignature, verify
 from hub.telemetry import current_trace_headers, setup_telemetry, shutdown_telemetry
 
 log = logging.getLogger(__name__)
@@ -19,7 +22,14 @@ tracer = trace.get_tracer("hub.ingest")
 _DROP_HEADERS = {"authorization", "cookie"}
 
 
-def create_app(dsn: str | None = None) -> FastAPI:
+def create_app(
+    dsn: str | None = None,
+    secrets: dict[str, str] | None = None,
+    tolerance_s: int = DEFAULT_TOLERANCE_S,
+) -> FastAPI:
+    """`secrets` maps source -> webhook secret; a source with a secret only accepts signed requests."""
+    secrets = {k: v for k, v in (secrets or {}).items() if v}
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.pool = await create_pool(dsn)
@@ -41,8 +51,16 @@ def create_app(dsn: str | None = None) -> FastAPI:
         normalize = NORMALIZERS.get(source)
         if normalize is None:
             raise HTTPException(404, f"unknown source: {source}")
+        raw = await request.body()
+        secret = secrets.get(source)
+        if secret:
+            try:
+                verify(secret, raw, request.headers.get(SIGNATURE_HEADERS[source]), tolerance_s)
+            except InvalidSignature as exc:
+                log.warning("rejected %s webhook: %s", source, exc)
+                raise HTTPException(401, "invalid signature") from None
         try:
-            body = await request.json()
+            body = json.loads(raw)
         except ValueError:
             raise HTTPException(400, "body is not JSON") from None
         if not isinstance(body, dict):
@@ -73,7 +91,14 @@ def build() -> FastAPI:
     """Entry point for uvicorn --factory."""
     logging.basicConfig(level=logging.INFO)
     setup_telemetry("hub-ingest")
-    app = create_app()
+    settings = get_settings()
+    missing = [src for src, secret in settings.webhook_secrets.items() if not secret]
+    if missing and settings.require_signatures:
+        raise RuntimeError(f"no webhook secret for {missing}; set HUB_<SOURCE>_WEBHOOK_SECRET "
+                           "or HUB_REQUIRE_SIGNATURES=false")
+    for src in missing:
+        log.warning("signature verification is OFF for source %s", src)
+    app = create_app(secrets=settings.webhook_secrets, tolerance_s=settings.signature_tolerance_s)
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
     FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz")

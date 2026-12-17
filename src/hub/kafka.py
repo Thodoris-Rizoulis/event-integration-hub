@@ -23,16 +23,23 @@ async def _retry_start(client, what: str, attempts: int = 60) -> None:
     raise SystemExit(f"kafka never became ready for {what}")
 
 
-async def ensure_topic(settings: Settings) -> None:
+async def ensure_topics(settings: Settings) -> None:
+    """Create the main, retry and dead-letter topics if they don't exist."""
     admin = AIOKafkaAdminClient(bootstrap_servers=settings.kafka_bootstrap)
     await _retry_start(admin, "admin")
     try:
-        await admin.create_topics(
-            [NewTopic(settings.topic, num_partitions=settings.topic_partitions, replication_factor=1)]
-        )
-        log.info("created topic %s", settings.topic)
-    except TopicAlreadyExistsError:
-        pass
+        existing = set(await admin.list_topics())
+        wanted = [
+            NewTopic(name, num_partitions=settings.topic_partitions, replication_factor=1)
+            for name in (settings.topic, settings.retry_topic, settings.dlq_topic)
+            if name not in existing
+        ]
+        if wanted:
+            try:
+                await admin.create_topics(wanted)
+                log.info("created topics %s", [t.name for t in wanted])
+            except TopicAlreadyExistsError:
+                pass  # another service created them at the same time
     finally:
         await admin.close()
 
@@ -48,11 +55,11 @@ async def start_producer(settings: Settings) -> AIOKafkaProducer:
     return producer
 
 
-async def start_consumer(settings: Settings) -> AIOKafkaConsumer:
+async def start_consumer(settings: Settings, topic: str, group_id: str) -> AIOKafkaConsumer:
     consumer = AIOKafkaConsumer(
-        settings.topic,
+        topic,
         bootstrap_servers=settings.kafka_bootstrap,
-        group_id=settings.consumer_name,
+        group_id=group_id,
         enable_auto_commit=False,  # we commit only after the DB transaction committed
         auto_offset_reset="earliest",
         isolation_level="read_committed",

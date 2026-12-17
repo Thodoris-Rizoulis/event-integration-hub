@@ -1,7 +1,9 @@
 """Test fixtures. Tests use their own database (hub_test) on the same Postgres server, recreated per session
 and truncated per test, so they never touch the data of the running stack."""
 
+import json
 import os
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -73,3 +75,46 @@ def make_event(key: str = "k1", subject: str = "customer:c1", occurred: datetime
         occurred_at=occurred or datetime(2026, 12, 1, tzinfo=UTC),
         data=data or {"n": 1},
     )
+
+
+# --- Kafka-less helpers for consumer tests -------------------------------------------------------------------
+
+@dataclass
+class Record:
+    """Stand-in for aiokafka's ConsumerRecord."""
+
+    value: bytes
+    offset: int = 0
+    topic: str = "events.v1"
+    partition: int = 0
+    key: bytes | None = b"generic|customer:c1"
+    headers: list = field(default_factory=list)
+
+
+def encoded(ev: Event) -> bytes:
+    return json.dumps(ev.model_dump(mode="json")).encode()
+
+
+class ForwardRecorder:
+    """Fake producer for MessageHandler: records what would be produced; can be made to fail."""
+
+    def __init__(self, fail: bool = False):
+        self.sent: list[tuple[str, bytes | None, bytes, list]] = []
+        self.fail = fail
+
+    async def __call__(self, topic, key, value, headers):
+        if self.fail:
+            raise RuntimeError("kafka down")
+        self.sent.append((topic, key, value, headers))
+
+    def as_records(self, topic: str | None = None) -> list[Record]:
+        return [Record(value=v, key=k, headers=h, topic=t, offset=i)
+                for i, (t, k, v, h) in enumerate(self.sent) if topic is None or t == topic]
+
+
+class SleepRecorder:
+    def __init__(self):
+        self.calls: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
