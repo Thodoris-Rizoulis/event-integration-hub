@@ -39,7 +39,7 @@ class Recorder:
 async def test_publishes_in_order_and_marks_published(pool):
     events = await seed(pool, 5)
     rec = Recorder()
-    relay = Relay(pool, rec, batch_size=2)
+    relay = Relay(pool, rec, batch=2)
     assert [await relay.run_once() for _ in range(4)] == [2, 2, 1, 0]
     assert [r.event_id for r in rec.sent] == [e.event_id for e in events]
     assert await unpublished(pool) == 0
@@ -75,7 +75,7 @@ async def test_crash_after_send_republishes_and_consumer_applies_once(pool):
 async def test_parallel_relays_never_take_the_same_rows(pool):
     await seed(pool, 50)
     rec_a, rec_b = Recorder(delay=0.05), Recorder(delay=0.05)
-    a, b = Relay(pool, rec_a, batch_size=10), Relay(pool, rec_b, batch_size=10)
+    a, b = Relay(pool, rec_a, batch=10), Relay(pool, rec_b, batch=10)
 
     async def drain(relay):
         while await relay.run_once():

@@ -7,6 +7,10 @@ One iteration, inside one DB transaction:
 If publishing fails the transaction rolls back and the rows are retried with backoff.
 If the process dies after the acks but before the commit, the rows are published again:
 duplicates are expected downstream and the consumer drops them.
+
+The batch size adapts to the lag (AdaptiveBatch): small batches when the outbox is nearly empty (short
+transactions, low latency), doubling while batches come back full (fewer round trips, bigger Kafka batches),
+halving when a batch takes longer than the target or the backlog is gone.
 """
 
 import asyncio
@@ -14,6 +18,7 @@ import json
 import logging
 import random
 import signal
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -50,14 +55,47 @@ class OutboxRow:
 Publisher = Callable[[list[OutboxRow]], Awaitable[None]]
 
 
+class AdaptiveBatch:
+    """Batch size between min_size and max_size, driven by how full and how slow the last batch was."""
+
+    def __init__(self, min_size: int, max_size: int, target_s: float = 1.0):
+        if not 0 < min_size <= max_size:
+            raise ValueError("need 0 < min_size <= max_size")
+        self.min_size = min_size
+        self.max_size = max_size
+        self.target_s = target_s
+        self.size = min_size
+
+    def update(self, published: int, took_s: float) -> int:
+        if took_s > self.target_s:  # Kafka or the DB is slow: smaller transactions
+            self.size = max(self.min_size, self.size // 2)
+        elif published >= self.size:  # full batch: more is waiting
+            self.size = min(self.max_size, self.size * 2)
+        else:  # backlog drained
+            self.size = max(self.min_size, self.size // 2)
+        return self.size
+
+
 class Relay:
-    def __init__(self, pool: asyncpg.Pool, publish: Publisher, batch_size: int = 100):
+    def __init__(self, pool: asyncpg.Pool, publish: Publisher, batch: AdaptiveBatch | int = 100,
+                 clock: Callable[[], float] = time.monotonic):
         self.pool = pool
         self.publish = publish
-        self.batch_size = batch_size
+        self.batch = batch if isinstance(batch, AdaptiveBatch) else AdaptiveBatch(batch, batch)
+        self.clock = clock
+
+    @property
+    def batch_size(self) -> int:
+        return self.batch.size
 
     async def run_once(self) -> int:
         """Publish one batch. Returns how many rows were published (0 = outbox empty)."""
+        started = self.clock()
+        published = await self._publish_batch(self.batch.size)
+        self.batch.update(published, self.clock() - started)
+        return published
+
+    async def _publish_batch(self, limit: int) -> int:
         rows: list[OutboxRow] = []
         try:
             async with self.pool.acquire() as conn, conn.transaction():
@@ -70,7 +108,7 @@ class Relay:
                     LIMIT $1
                     FOR UPDATE SKIP LOCKED
                     """,
-                    self.batch_size,
+                    limit,
                 )
                 if not records:
                     return 0
@@ -104,7 +142,7 @@ class Relay:
                 await _sleep_or_stop(stop, delay)
                 continue
             if published:
-                log.info("published %d events", published)
+                log.info("published %d events (next batch %d)", published, self.batch.size)
             else:
                 await _sleep_or_stop(stop, poll_interval)  # empty outbox: don't hammer the DB
 
@@ -154,7 +192,8 @@ async def main(settings: Settings | None = None) -> None:
     pool = await create_pool(settings.database_url)
     producer = await start_producer(settings)
     try:
-        relay = Relay(pool, kafka_publisher(producer, settings.topic), settings.relay_batch_size)
+        batch = AdaptiveBatch(settings.relay_batch_min, settings.relay_batch_max, settings.relay_target_publish_s)
+        relay = Relay(pool, kafka_publisher(producer, settings.topic), batch)
         log.info("relay started")
         await relay.run(stop, settings.relay_poll_interval_s)
     finally:

@@ -29,7 +29,7 @@ async consumer that keeps an `entity_state` projection.
 Built as planned, plus: failure classes (poison / permanent / transient / infrastructure, see design.md), retries
 and dead letters stay in the event's trace, `python -m hub.send` to sign test webhooks.
 
-## M3: Real sources and backpressure (~3-4 days)
+## M3: Real sources and backpressure (~3-4 days) ✅ done 2026-12-18
 
 - Stripe: verified webhooks from the Stripe CLI (`stripe trigger …`) in test mode.
 - Pollers: Gmail (or a Gmail-shaped mock) and ERP poller with a stored cursor/checkpoint, written as asyncio tasks.
@@ -37,6 +37,11 @@ and dead letters stay in the event's trace, `python -m hub.send` to sign test we
   `503 Retry-After` when outbox lag passes a threshold. Relay batch size adapts to lag.
 
 **Demo:** slow downstream → consumer lag grows, nothing is dropped, catches up when the downstream recovers.
+
+Built as planned, with two limits: the Gmail poller talks to a Gmail-shaped mock (no OAuth / real mailbox), and
+the live Stripe CLI path is wired (compose profile `stripe`) but needs Teo's test-mode key to run; the Stripe side
+is verified with real-shaped, CLI-style signed events. Also added: one worker per partition (partitions processed
+in parallel), compare-and-set poller cursors, `python -m hub.lag`, `hub.send` retries 503s.
 
 ## M4: Observability (~3 days)
 

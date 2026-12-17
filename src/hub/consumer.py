@@ -4,6 +4,9 @@ Per message, in one DB transaction: insert (consumer, event_id) into processed_e
 apply the side effects. The Kafka offset is committed after the DB commit, so a crash in between causes a
 redelivery that the dedup row turns into a no-op.
 
+Backpressure: one bounded queue and one worker per partition; a full queue pause()s its partition
+(PartitionedConsumer below).
+
 Failures are routed by class (docs/design.md, "Failure handling"):
   poison / permanent -> DLQ;  transient -> in-place retries -> retry topic -> DLQ;
   infrastructure (our DB, producing the retry copy) -> rewind and back off, nothing is skipped.
@@ -19,7 +22,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener, ConsumerRecord, TopicPartition
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import ValidationError
@@ -29,7 +32,7 @@ from hub.db import create_pool
 from hub.erp import ErpClient
 from hub.errors import PermanentError
 from hub.events import Event
-from hub.kafka import ensure_topics, start_consumer, start_producer
+from hub.kafka import ensure_topics, new_consumer, start_client, start_producer
 from hub.telemetry import (
     context_from_headers,
     current_trace_headers,
@@ -115,8 +118,9 @@ class EventProcessor:
         # Side effect 2: sync customers to the ERP. It cannot join our transaction, so it gets the event id as
         # idempotency key: if we fail after it succeeded, the retry is answered from its idempotency store.
         # A failure here rolls back the dedup row too, so the event is retried, not lost.
+        # Events that came *from* the ERP are never written back to it (no sync loops).
         kind, _, entity_id = event.subject.partition(":")
-        if self.erp is not None and is_latest and kind == "customer" and entity_id:
+        if self.erp is not None and is_latest and kind == "customer" and entity_id and event.source != "erp":
             await self.erp.upsert_customer(entity_id, event.data, str(event.event_id))
 
 
@@ -255,35 +259,184 @@ class MessageHandler:
         return outcome
 
 
-async def consume(consumer: AIOKafkaConsumer, handler: MessageHandler, stop: asyncio.Event, max_records: int) -> None:
-    failures = 0
-    while not stop.is_set():
-        batches = await consumer.getmany(timeout_ms=500, max_records=max_records)
-        for tp, records in batches.items():
-            done_offset: int | None = None
-            for record in records:
-                try:
-                    await handler.handle(record)
-                except Exception:
-                    # Infrastructure is down: don't skip. Commit what is done, rewind, back off, retry.
-                    failures += 1
-                    delay = min(30.0, 0.5 * 2**failures) * random.uniform(0.5, 1.0)
-                    log.exception("infrastructure error at %s offset %d, retry in %.1fs", tp, record.offset, delay)
-                    if done_offset is not None:
-                        await consumer.commit({tp: done_offset})
-                    consumer.seek(tp, record.offset)
-                    await asyncio.sleep(delay)
-                    break
-                failures = 0
-                done_offset = record.offset + 1
-            else:
-                if done_offset is not None:
-                    await consumer.commit({tp: done_offset})
+# --- Kafka loop: one fetcher, one worker per partition, bounded queues with pause()/resume() ---------------------
+
+
+@dataclass
+class _Partition:
+    tp: TopicPartition
+    queue: asyncio.Queue
+    task: asyncio.Task | None = None
+    done_offset: int | None = None  # next offset to commit (last handled + 1)
+    committed_offset: int | None = None
+    rewind_to: int | None = None  # after a seek: drop stale prefetched records until this offset comes back
+    paused: bool = False
+    failures: int = 0
+    last_commit: float = 0.0
+
+
+class PartitionedConsumer(ConsumerRebalanceListener):
+    """Backpressure for the consumer.
+
+    A fetcher calls `getmany()` and puts records into one bounded in-process queue per partition; one worker task per
+    partition handles them in order (partitions run in parallel, order within a partition is kept). When a queue
+    reaches `queue_size` (the downstream is slow), the fetcher `pause()`s that partition: Kafka keeps the backlog,
+    memory stays bounded (at most queue_size + max_records per partition), and the fetcher keeps polling, so the
+    consumer stays in its group (no max.poll.interval timeout) and other partitions keep moving. At half the size
+    it `resume()`s.
+
+    Offsets are committed by the workers after the record is handled (every `commit_interval_s`, and when the
+    queue runs empty). On rebalance, revoked partitions' workers are cancelled and their done offsets committed;
+    cancelling mid-record is safe because processing is idempotent (the record is redelivered and deduplicated).
+    """
+
+    def __init__(self, consumer: AIOKafkaConsumer, handler: "MessageHandler", max_records: int = 100,
+                 queue_size: int = 50, commit_interval_s: float = 1.0,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 clock: Callable[[], float] = time.monotonic):
+        self.consumer = consumer
+        self.handler = handler
+        self.max_records = max_records
+        self.high = max(1, queue_size)
+        self.low = self.high // 2
+        self.commit_interval_s = commit_interval_s
+        self.sleep = sleep
+        self.clock = clock
+        self.partitions: dict[TopicPartition, _Partition] = {}
+        self.max_queued = 0  # high-water mark of any queue, for tests and logs
+
+    # -- fetcher ------------------------------------------------------------------------------------------------
+
+    async def run(self, stop: asyncio.Event, shutdown_grace_s: float = 10.0) -> None:
+        try:
+            while not stop.is_set():
+                batches = await self.consumer.getmany(timeout_ms=500, max_records=self.max_records)
+                for tp, records in batches.items():
+                    part = self._partition(tp)
+                    for record in records:
+                        part.queue.put_nowait(record)  # cannot overflow: see the bound in the docstring
+                    self.max_queued = max(self.max_queued, part.queue.qsize())
+                self._flow_control()
+                self._raise_if_worker_crashed()
+        finally:
+            await self.close(shutdown_grace_s)
+
+    def _partition(self, tp: TopicPartition) -> _Partition:
+        part = self.partitions.get(tp)
+        if part is None:
+            part = _Partition(tp, asyncio.Queue(maxsize=self.high + self.max_records), last_commit=self.clock())
+            part.task = asyncio.create_task(self._work(part), name=f"worker-{tp.topic}-{tp.partition}")
+            self.partitions[tp] = part
+        return part
+
+    def _flow_control(self) -> None:
+        for part in self.partitions.values():
+            size = part.queue.qsize()
+            if not part.paused and size >= self.high:
+                self.consumer.pause(part.tp)
+                part.paused = True
+                log.info("paused %s-%d: %d records queued (downstream slow)", part.tp.topic, part.tp.partition, size)
+            elif part.paused and size <= self.low:
+                self.consumer.resume(part.tp)
+                part.paused = False
+                log.info("resumed %s-%d: %d records queued", part.tp.topic, part.tp.partition, size)
+
+    def _raise_if_worker_crashed(self) -> None:
+        for part in self.partitions.values():
+            if part.task is not None and part.task.done() and not part.task.cancelled() and part.task.exception():
+                raise RuntimeError(f"worker for {part.tp} crashed") from part.task.exception()
+
+    # -- workers ------------------------------------------------------------------------------------------------
+
+    async def _work(self, part: _Partition) -> None:
+        while True:
+            record = await part.queue.get()
+            if part.rewind_to is not None:
+                if record.offset != part.rewind_to:
+                    continue  # fetched before the seek; it will come again in order
+                part.rewind_to = None
+            try:
+                await self.handler.handle(record)
+            except Exception:
+                # Infrastructure is down: don't skip. Drop what is queued, seek back to this record, back off.
+                part.failures += 1
+                delay = min(30.0, 0.5 * 2**part.failures) * random.uniform(0.5, 1.0)
+                log.exception("infrastructure error at %s offset %d, retry in %.1fs", part.tp, record.offset, delay)
+                await self._commit(part)
+                while not part.queue.empty():
+                    part.queue.get_nowait()
+                part.rewind_to = record.offset
+                self.consumer.seek(part.tp, record.offset)
+                await self.sleep(delay)
+                continue
+            part.failures = 0
+            part.done_offset = record.offset + 1
+            if part.queue.empty() or self.clock() - part.last_commit >= self.commit_interval_s:
+                await self._commit(part)
+
+    async def _commit(self, part: _Partition) -> None:
+        offset = part.done_offset
+        if offset is None or offset == part.committed_offset:
+            return
+        try:
+            await self.consumer.commit({part.tp: offset})
+        except Exception as exc:  # rebalance or coordinator gone: redelivery is deduplicated, so just log
+            log.warning("commit of %s at %d failed: %r", part.tp, offset, exc)
+            return
+        part.committed_offset = offset
+        part.last_commit = self.clock()
+
+    # -- rebalance and shutdown ---------------------------------------------------------------------------------
+
+    async def _stop_partition(self, part: _Partition) -> None:
+        if part.task is not None and not part.task.done():
+            part.task.cancel()
+            try:
+                await part.task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("worker for %s failed", part.tp)
+        await self._commit(part)
+
+    async def on_partitions_revoked(self, revoked) -> None:
+        for tp in revoked:
+            part = self.partitions.pop(tp, None)
+            if part is not None:
+                await self._stop_partition(part)
+        if revoked:
+            log.info("partitions revoked: %s", sorted((tp.topic, tp.partition) for tp in revoked))
+
+    async def on_partitions_assigned(self, assigned) -> None:
+        if assigned:
+            log.info("partitions assigned: %s", sorted((tp.topic, tp.partition) for tp in assigned))
+
+    async def close(self, grace_s: float = 10.0) -> None:
+        """Let workers finish what is queued for up to grace_s, then cancel them and commit what is done."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace_s
+        while loop.time() < deadline and any(
+            not p.queue.empty() and p.rewind_to is None and p.task is not None and not p.task.done()
+            for p in self.partitions.values()
+        ):
+            await asyncio.sleep(0.05)
+        for part in list(self.partitions.values()):
+            await self._stop_partition(part)
+        self.partitions.clear()
+
+
+async def consume(consumer: AIOKafkaConsumer, handler: "MessageHandler", stop: asyncio.Event, max_records: int,
+                  queue_size: int = 50, commit_interval_s: float = 1.0, shutdown_grace_s: float = 10.0
+                  ) -> PartitionedConsumer:
+    runner = PartitionedConsumer(consumer, handler, max_records, queue_size, commit_interval_s)
+    await runner.run(stop, shutdown_grace_s)
+    return runner
 
 
 async def main(settings: Settings | None = None) -> None:
     settings = settings or get_settings()
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     setup_telemetry("hub-consumer")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -303,23 +456,29 @@ async def main(settings: Settings | None = None) -> None:
     pool = await create_pool(settings.database_url)
     erp = ErpClient(settings.erp_url, settings.erp_timeout_s) if settings.erp_url else None
     producer = await start_producer(settings)
-    main_consumer = await start_consumer(settings, settings.topic, settings.consumer_name)
-    retry_consumer = await start_consumer(settings, settings.retry_topic, f"{settings.consumer_name}-retry")
+    # Same processor (same dedup name) for both loops: an event is applied once, whichever loop gets it.
+    handler = MessageHandler(
+        EventProcessor(pool, settings.consumer_name, erp),
+        producer_forward(producer),
+        RetryPolicy.from_settings(settings),
+        settings.retry_topic,
+        settings.dlq_topic,
+        sleep=sleep_or_stop,
+    )
+    main_consumer = new_consumer(settings, settings.consumer_name)
+    retry_consumer = new_consumer(settings, f"{settings.consumer_name}-retry")
+    runners = []
+    for consumer, topic in ((main_consumer, settings.topic), (retry_consumer, settings.retry_topic)):
+        runner = PartitionedConsumer(consumer, handler, settings.consumer_max_records,
+                                     settings.consumer_queue_size, settings.consumer_commit_interval_s)
+        consumer.subscribe([topic], listener=runner)
+        runners.append(runner)
     try:
-        # Same processor (same dedup name) for both loops: an event is applied once, whichever loop gets it.
-        handler = MessageHandler(
-            EventProcessor(pool, settings.consumer_name, erp),
-            producer_forward(producer),
-            RetryPolicy.from_settings(settings),
-            settings.retry_topic,
-            settings.dlq_topic,
-            sleep=sleep_or_stop,
-        )
-        log.info("consumer %s started (erp=%s)", settings.consumer_name, settings.erp_url or "off")
-        await asyncio.gather(
-            consume(main_consumer, handler, stop, settings.consumer_max_records),
-            consume(retry_consumer, handler, stop, settings.consumer_max_records),
-        )
+        await start_client(main_consumer)
+        await start_client(retry_consumer)
+        log.info("consumer %s started (erp=%s, queue=%d/partition)", settings.consumer_name,
+                 settings.erp_url or "off", settings.consumer_queue_size)
+        await asyncio.gather(*(r.run(stop, settings.consumer_shutdown_grace_s) for r in runners))
     finally:
         await main_consumer.stop()
         await retry_consumer.stop()

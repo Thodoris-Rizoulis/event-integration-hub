@@ -4,6 +4,10 @@ PUT /customers/{id} needs an Idempotency-Key header. A known key gets the stored
 (`Idempotent-Replayed: true`) without applying again; concurrent requests with the same key share one result;
 failed responses are not stored, so a retry with the same key can still succeed.
 
+Orders (polled by the hub): GET /orders?updated_after=<iso>&after_id=<id>&limit=N returns orders in
+(updated_at, id) order strictly after that cursor (keyset pagination: equal timestamps are not skipped).
+POST /admin/orders creates or updates orders (version + 1, updated_at = now unless given).
+
 Faults (env or POST /admin/faults): latency_ms, failure_rate (0..1, answers 503), and per-customer faults
 {"cus_x": {"status": 503, "times": 2}} (times = null means forever).
 State is in memory: the mock runs as a single replica.
@@ -13,9 +17,10 @@ import asyncio
 import os
 import random
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -23,6 +28,14 @@ from pydantic import BaseModel
 class CustomerFault(BaseModel):
     status: int = 503
     times: int | None = None  # None = always
+
+
+class OrderChange(BaseModel):
+    id: str | None = None  # None = new order(s)
+    status: str = "open"
+    total: float = 0.0
+    updated_at: datetime | None = None  # tests can force equal timestamps
+    count: int = 1  # with id=None: create this many orders
 
 
 class Faults(BaseModel):
@@ -39,6 +52,8 @@ class ErpState:
     inflight: dict[str, asyncio.Future] = field(default_factory=dict)
     applies: dict[str, int] = field(default_factory=dict)  # idempotency key -> times applied (must stay 1)
     requests: int = 0
+    orders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    next_order: int = 1000
 
 
 def create_app(faults: Faults | None = None) -> FastAPI:
@@ -104,6 +119,46 @@ def create_app(faults: Faults | None = None) -> FastAPI:
             raise
         finally:
             state.inflight.pop(idempotency_key, None)
+
+    def order_json(order: dict[str, Any]) -> dict[str, Any]:
+        return {**order, "updated_at": order["updated_at"].isoformat()}
+
+    @app.get("/orders")
+    async def list_orders(updated_after: datetime | None = None, after_id: str = "",
+                          limit: int = Query(100, ge=1, le=1000)) -> dict:
+        state.requests += 1
+        if state.faults.latency_ms:
+            await asyncio.sleep(state.faults.latency_ms / 1000)
+        if state.faults.failure_rate and random.random() < state.faults.failure_rate:
+            raise HTTPException(503, "injected fault")
+        ordered = sorted(state.orders.values(), key=lambda o: (o["updated_at"], o["id"]))
+        if updated_after is not None:
+            if updated_after.tzinfo is None:
+                updated_after = updated_after.replace(tzinfo=UTC)
+            ordered = [o for o in ordered if (o["updated_at"], o["id"]) > (updated_after, after_id)]
+        page = ordered[:limit]
+        return {"orders": [order_json(o) for o in page], "has_more": len(ordered) > limit}
+
+    @app.post("/admin/orders")
+    async def change_orders(change: OrderChange) -> dict:
+        ids = [change.id] if change.id else []
+        if not ids:
+            for _ in range(change.count):
+                state.next_order += 1
+                ids.append(f"ord_{state.next_order}")
+        out = []
+        for order_id in ids:
+            old = state.orders.get(order_id)
+            order = {
+                "id": order_id,
+                "status": change.status,
+                "total": change.total,
+                "version": (old["version"] + 1) if old else 1,
+                "updated_at": change.updated_at or datetime.now(UTC),
+            }
+            state.orders[order_id] = order
+            out.append(order_json(order))
+        return {"orders": out}
 
     @app.get("/customers/{customer_id}")
     async def get_customer(customer_id: str) -> dict:

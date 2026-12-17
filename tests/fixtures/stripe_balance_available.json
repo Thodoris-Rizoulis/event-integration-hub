@@ -1,0 +1,18 @@
+{
+  "id": "evt_1QfZy9LkdIwHu7ixBalAnce1",
+  "object": "event",
+  "api_version": "2024-06-20",
+  "created": 1765900100,
+  "data": {
+    "object": {
+      "object": "balance",
+      "available": [{"amount": 2000, "currency": "eur", "source_types": {"card": 2000}}],
+      "livemode": false,
+      "pending": [{"amount": 0, "currency": "eur", "source_types": {"card": 0}}]
+    }
+  },
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": {"id": null, "idempotency_key": null},
+  "type": "balance.available"
+}

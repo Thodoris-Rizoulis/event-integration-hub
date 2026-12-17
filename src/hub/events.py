@@ -47,18 +47,21 @@ def _require(body: dict[str, Any], key: str) -> Any:
 
 
 def normalize_stripe(headers: Mapping[str, str], body: dict[str, Any]) -> Event:
-    """Stripe event object: {id: evt_..., type, created, data: {object: {id, object, ...}}}."""
+    """Stripe event object: {id: evt_..., type, created, data: {object: {id, object, ...}}}.
+
+    A few Stripe objects have no id (e.g. `balance`): the object type alone is the subject then."""
     event_key = str(_require(body, "id"))
     obj = (body.get("data") or {}).get("object") or {}
-    if not obj.get("id"):
+    if not obj.get("id") and not obj.get("object"):
         raise InvalidWebhook("missing field: data.object.id")
+    subject = f"{obj.get('object', 'object')}:{obj['id']}" if obj.get("id") else str(obj["object"])
     created = body.get("created")
     occurred = datetime.fromtimestamp(int(created), UTC) if created else datetime.now(UTC)
     return Event(
         event_id=make_event_id("stripe", event_key),
         source="stripe",
         type=str(_require(body, "type")),
-        subject=f"{obj.get('object', 'object')}:{obj['id']}",
+        subject=subject,
         idempotency_key=event_key,
         occurred_at=occurred,
         data=obj,
@@ -85,6 +88,47 @@ def normalize_generic(headers: Mapping[str, str], body: dict[str, Any]) -> Event
         idempotency_key=str(key),
         occurred_at=occurred,
         data=body.get("data") or {},
+    )
+
+
+# --- Polled sources (the pollers build events from API objects) --------------------------------------------------
+
+
+def gmail_message_event(message: dict[str, Any], mailbox: str) -> Event:
+    """Gmail `users.messages.get` (format=metadata) -> message.added event; one entity per thread."""
+    headers = {h["name"].lower(): h["value"] for h in (message.get("payload") or {}).get("headers", [])}
+    key = f"{mailbox}:{message['id']}"
+    return Event(
+        event_id=make_event_id("gmail", key),
+        source="gmail",
+        type="message.added",
+        subject=f"thread:{message['threadId']}",
+        idempotency_key=key,
+        occurred_at=datetime.fromtimestamp(int(message["internalDate"]) / 1000, UTC),
+        data={
+            "id": message["id"],
+            "thread_id": message["threadId"],
+            "label_ids": message.get("labelIds", []),
+            "from": headers.get("from"),
+            "subject": headers.get("subject"),
+            "snippet": message.get("snippet", ""),
+            "mailbox": mailbox,
+        },
+    )
+
+
+def erp_order_event(order: dict[str, Any]) -> Event:
+    """ERP order row -> order.created / order.updated; one event per order version."""
+    key = f"order:{order['id']}:v{order['version']}"
+    updated = datetime.fromisoformat(order["updated_at"])
+    return Event(
+        event_id=make_event_id("erp", key),
+        source="erp",
+        type="order.created" if order["version"] == 1 else "order.updated",
+        subject=f"order:{order['id']}",
+        idempotency_key=key,
+        occurred_at=updated if updated.tzinfo else updated.replace(tzinfo=UTC),
+        data=order,
     )
 
 

@@ -1,26 +1,27 @@
 # event-integration-hub
 
-Event-driven integration hub: webhooks (and later pollers) → normalized events → idempotent consumers, built to
-lose nothing and process nothing twice. Python 3.12 + asyncio, PostgreSQL transactional outbox, Kafka,
-OpenTelemetry. Later milestones add pollers and backpressure, Prometheus/Grafana, k3s + Helm, and chaos and load
-tests.
+Event-driven integration hub: webhooks and pollers → normalized events → idempotent consumers, built to lose
+nothing and process nothing twice. Python 3.12 + asyncio, PostgreSQL transactional outbox, Kafka, OpenTelemetry.
+Later milestones add Prometheus/Grafana, k3s + Helm, and chaos and load tests.
 
-**Status:** milestone 2 of 6 done (2026-12-17): signed webhooks → outbox → Kafka → idempotent consumer that syncs
-a downstream ERP, with retries, a retry topic, a DLQ and replay, and tracing.
+**Status:** milestone 3 of 6 done (2026-12-18): signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
+mock, ERP orders) → outbox → Kafka → idempotent consumer that syncs a downstream ERP, with retries, a retry topic,
+a DLQ and replay, backpressure end to end, and tracing.
 See [docs/design.md](docs/design.md) and [docs/milestones.md](docs/milestones.md).
 
 ## How it works
 
 ```
-POST /webhooks/{source} ─▶ ingest (FastAPI): verify HMAC signature
-   (Stripe-style signed)        │ one transaction
-                                ▼
-                   Postgres: inbound_webhooks + outbox
-                                │ relay (asyncio): SELECT … FOR UPDATE SKIP LOCKED, produce, wait for acks, mark
-                                ▼
+POST /webhooks/{source} ─▶ ingest (FastAPI): verify HMAC signature;      pollers (asyncio tasks): Gmail history,
+   (Stripe / Stripe CLI)        │ 503 Retry-After if the outbox lags        ERP orders; cursor + page in one tx
+                                │ one transaction                                │
+                                ▼                                                ▼
+                   Postgres: inbound_webhooks + outbox  ◀──────────────────────────┘
+                                │ relay (asyncio): SELECT … FOR UPDATE SKIP LOCKED, produce, wait for acks, mark;
+                                ▼                  batch size adapts to the backlog
                    Kafka  events.v1  (key = source|subject)
                                 │ consumer group, manual offset commit
-                                ▼
+                                ▼ one bounded queue + worker per partition; full queue → pause(partition)
           consumer (asyncio) ── one transaction: processed_events (dedup) + entity_state
                 │               + PUT /customers/{id} on the ERP with Idempotency-Key = event_id
                 │ fails?
@@ -40,6 +41,13 @@ POST /webhooks/{source} ─▶ ingest (FastAPI): verify HMAC signature
   answered from the ERP's idempotency store.
 - **A bad message doesn't block the partition:** it moves to the retry topic and then the DLQ, while other events
   keep flowing.
+- **Pollers lose nothing either:** each page of changes is written to the outbox in the same transaction that
+  advances the poller's cursor (Gmail `historyId`; ERP `(updated_at, id)` keyset). Expired Gmail history → full
+  resync, deduplicated.
+- **Backpressure, not buffering:** a slow downstream fills a partition's bounded queue and the consumer
+  `pause()`s that partition (Kafka holds the backlog, other partitions keep moving, the consumer stays in its
+  group); it `resume()`s as the queue drains. If the relay or Kafka fall behind, the outbox lag rises and the
+  ingest answers `503 Retry-After` (Stripe retries) while the pollers wait.
 - **Tracing:** one trace per event across ingest → relay → consumer → retries → replay (W3C `traceparent` is
   stored in the outbox row and carried in Kafka headers). View it in Jaeger.
 
@@ -54,7 +62,8 @@ docker compose up -d --build
 | What | Where |
 |---|---|
 | Ingest API (+ OpenAPI docs) | http://localhost:8000/docs |
-| Mock ERP (+ fault injection) | http://localhost:8080/docs |
+| Mock ERP (+ fault injection, orders) | http://localhost:8080/docs |
+| Mock Gmail API (+ admin: new mail) | http://localhost:8081/docs |
 | Jaeger UI (traces) | http://localhost:16686 |
 | Postgres | `localhost:5433`, user/db `hub`, password `hub` (local dev only) |
 | Kafka (from the host) | `localhost:29092` |
@@ -99,6 +108,67 @@ ERP faults: `POST /admin/faults` with `{"latency_ms": 200, "failure_rate": 0.3, 
 `PUT /admin/faults/customers/{id}` with `{"status": 503, "times": 2}` (`times: null` = forever).
 `replay` also takes `--error-type TransientError`, `--all` and `--dry-run`.
 
+### Demo 3: slow downstream → lag grows, nothing lost, catches up
+
+```bash
+curl -X POST localhost:8080/admin/faults -H 'content-type: application/json' -d '{"latency_ms": 200}'
+# send a burst of 300 signed customer events (any loop over `python -m hub.send` works; the tests use hub.send.send)
+docker compose exec consumer python -m hub.lag --watch 2
+#   consumer_lag=237 {0: 84, 1: 87, 2: 66} ... 132 ... 41 ... 0
+docker compose logs consumer | grep -E "paused|resumed"
+#   paused events.v1-1: 62 records queued (downstream slow) ... resumed events.v1-1: 9 records queued
+curl -X POST localhost:8080/admin/faults -H 'content-type: application/json' -d '{"latency_ms": 20}'
+```
+
+Measured locally (Docker Desktop, 2026-12-18): 300 events with the ERP at 200 ms per call, consumer lag peaked
+at 237 and drained in ~20 s (mostly while the ERP was still slow: 3 partitions in parallel); 300 rows, each `applied_events = 1`, ERP `max_applies_per_key = 1`.
+
+### Demo 4: relay down → ingest sheds load → sender retries → nothing lost
+
+```bash
+HUB_OUTBOX_MAX_BACKLOG=50 docker compose up -d ingest pollers   # low limit for the demo
+docker compose stop relay
+# send 120 events once each: the first ~50 get 202, the rest 503 with Retry-After: 5 and
+#   {"error":"backpressure","backlog":51,...}; the pollers log "pausing, outbox backlog 51"
+docker compose start relay        # the sender's retries now get 202 (or 200 for the ones already accepted)
+docker compose up -d ingest pollers                             # back to the default limits
+```
+
+Measured locally: 120 events, first attempt 59 × 202 and 61 × 503; after the relay came back, the retries gave
+61 × 202 and 59 × 200 (duplicates); 120 applied, each once. The limit is soft: the lag reading is reused for
+`HUB_OUTBOX_LAG_REFRESH_S` (1 s), so a few more than 50 get in.
+
+### Demo 5: pollers
+
+```bash
+curl -X POST localhost:8081/admin/messages -H 'content-type: application/json' \
+     -d '{"sender": "teo@example.com", "subject": "hello", "count": 3}'     # new mail in the mock mailbox
+curl -X POST localhost:8080/admin/orders -H 'content-type: application/json' -d '{"total": 42.5}'
+docker compose exec postgres psql -U hub -c "select source, subject, last_type from entity_state where source in ('gmail','erp')"
+docker compose exec postgres psql -U hub -c "select * from poller_checkpoints"
+```
+
+In Jaeger, service `hub-pollers`: one trace per poll, through `events.v1 publish` (relay) to `events.v1 process`.
+
+### Real Stripe test-mode events (Stripe CLI)
+
+Needs your own Stripe account in **test mode**. Keys stay in `.env` (git-ignored), never in compose or git.
+
+```bash
+# .env: STRIPE_API_KEY=sk_test_...   (Dashboard → Developers → API keys, test mode)
+docker compose --profile stripe run --rm stripe-cli listen --print-secret      # prints whsec_...
+# .env: STRIPE_WEBHOOK_SECRET=whsec_...   then restart the ingest so it uses it:
+docker compose up -d ingest
+docker compose --profile stripe up -d stripe-cli                               # stripe listen --forward-to ingest
+docker compose --profile stripe run --rm stripe-cli trigger customer.updated
+docker compose logs stripe-cli ingest consumer
+```
+
+What is verified without a Stripe account: real-shaped test-mode events (`customer.updated`, an id-less
+`balance.available`) signed the way `stripe listen` signs (`t=…,v1=…,v0=…`), retried deliveries of the same event,
+and that a re-serialized body fails verification (tests/test_stripe_cli.py). The live CLI path above has not been
+run yet.
+
 ## Tests
 
 pytest + pytest-asyncio, against a real Postgres (a separate `hub_test` database) and, for e2e, the running stack.
@@ -114,8 +184,17 @@ pytest + pytest-asyncio, against a real Postgres (a separate `hub_test` database
 - **Downstream:** ERP outage then recovery (applied once in the ERP), crash after the ERP call (answered from the
   ERP's idempotency store), 4xx → DLQ without retries, stale events not pushed, the mock's own idempotency
   (concurrent same key, failures not stored).
-- **End to end** (HTTP → Kafka → consumer → ERP): duplicates, 50 events none lost, unsigned rejected, transient
-  ERP failures recovered, poison event → DLQ while other traffic flows → replay twice → applied once.
+- **Pollers:** first run = full sync then incremental, crash between outbox insert and cursor update (re-read,
+  no duplicates), expired Gmail history → resync deduplicated, messages deleted before fetch, metadata fetches
+  bounded by a semaphore, two pollers at once (compare-and-set cursor), ERP keyset with equal timestamps across a
+  page boundary, order versions, back off on source errors, wait while the outbox is overloaded.
+- **Backpressure:** outbox lag reading (capped count, age, cache), ingest 503 + Retry-After stores nothing and
+  accepts the retry, adaptive relay batch, a stuck partition is paused and resumed while another keeps moving
+  (bounded queue, nothing lost), partitions in parallel with per-partition order, rebalance mid-record.
+- **Stripe CLI shape:** real-shaped events signed like `stripe listen`, retries, byte-exact signature.
+- **End to end** (HTTP/pollers → Kafka → consumer → ERP): duplicates, 50 events none lost, unsigned rejected,
+  transient ERP failures recovered, poison event → DLQ while other traffic flows → replay twice → applied once,
+  slow ERP → consumer lag builds → 180 events applied once after recovery, Gmail and ERP pollers end to end.
 
 In Docker (everything, including e2e):
 
@@ -136,11 +215,11 @@ uv run pytest
 
 ```
 src/hub/   config, db + schema.sql, events (envelope + normalizers), signing, outbox, ingest, relay,
-           consumer (retries, retry topic, DLQ), errors, erp (client), erp_mock, dlq (CLI), send (CLI),
-           kafka, telemetry
+           consumer (partition workers, retries, retry topic, DLQ), backpressure, pollers, errors,
+           erp (client), erp_mock, gmail_mock, dlq (CLI), send (CLI), lag (CLI), kafka, telemetry
 tests/     unit, DB-backed and e2e tests
 docs/      design and milestones
 ```
 
-Configuration is through environment variables (`HUB_*`, `OTEL_*`, `ERP_*`); see [.env.example](.env.example)
+Configuration is through environment variables (`HUB_*`, `OTEL_*`, `ERP_*`, `GMAIL_*`); see [.env.example](.env.example)
 and [src/hub/config.py](src/hub/config.py).

@@ -11,6 +11,11 @@ x-hub: &hub
     HUB_STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_local_dev_only}
     HUB_GENERIC_WEBHOOK_SECRET: ${GENERIC_WEBHOOK_SECRET:-generic_local_dev_only}
     HUB_ERP_URL: http://erp-mock:8080
+    HUB_GMAIL_URL: http://gmail-mock:8081
+    # Backpressure: ingest answers 503 / pollers wait above these (lower them to demo it)
+    HUB_OUTBOX_MAX_BACKLOG: ${HUB_OUTBOX_MAX_BACKLOG:-5000}
+    HUB_OUTBOX_MAX_AGE_S: ${HUB_OUTBOX_MAX_AGE_S:-30}
+    HUB_CONSUMER_QUEUE_SIZE: ${HUB_CONSUMER_QUEUE_SIZE:-50}
     # Short retry delays so the demo and the e2e tests don't wait long.
     HUB_RETRY_BASE_S: ${HUB_RETRY_BASE_S:-1.0}
     HUB_RETRY_MAX_REDELIVERIES: ${HUB_RETRY_MAX_REDELIVERIES:-3}
@@ -70,6 +75,19 @@ services:
       interval: 5s
       retries: 20
 
+  # Gmail-shaped mock API for the Gmail poller (POST localhost:8081/admin/messages to "receive" mail)
+  gmail-mock:
+    <<: *hub
+    command: ["uvicorn", "hub.gmail_mock:app", "--host", "0.0.0.0", "--port", "8081"]
+    ports: ["8081:8081"]
+    environment:
+      GMAIL_LATENCY_MS: ${GMAIL_LATENCY_MS:-0}
+      GMAIL_FAILURE_RATE: ${GMAIL_FAILURE_RATE:-0}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/healthz')"]
+      interval: 5s
+      retries: 20
+
   migrate:
     <<: *hub
     command: ["python", "-m", "hub.db"]
@@ -103,6 +121,27 @@ services:
       kafka: { condition: service_healthy }
       erp-mock: { condition: service_healthy }
 
+  pollers:
+    <<: *hub
+    command: ["python", "-m", "hub.pollers"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      gmail-mock: { condition: service_healthy }
+      erp-mock: { condition: service_healthy }
+
+  # Real Stripe test-mode events: set STRIPE_API_KEY (sk_test_...) and STRIPE_WEBHOOK_SECRET in .env, then
+  #   docker compose --profile stripe up -d stripe-cli
+  #   docker compose --profile stripe run --rm stripe-cli trigger customer.updated
+  stripe-cli:
+    image: stripe/stripe-cli:v1.56.4
+    profiles: [stripe]
+    command: ["listen", "--forward-to", "http://ingest:8000/webhooks/stripe"]
+    environment:
+      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
+      STRIPE_DEVICE_NAME: event-hub-local
+    depends_on:
+      ingest: { condition: service_healthy }
+
   # docker compose --profile test run --rm tests
   tests:
     <<: *hub
@@ -115,12 +154,15 @@ services:
       TEST_ADMIN_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/postgres
       E2E_BASE_URL: http://ingest:8000
       E2E_ERP_URL: http://erp-mock:8080
+      E2E_GMAIL_URL: http://gmail-mock:8081
       OTEL_SDK_DISABLED: "true"
     depends_on:
       postgres: { condition: service_healthy }
       ingest: { condition: service_healthy }
       erp-mock: { condition: service_healthy }
+      gmail-mock: { condition: service_healthy }
       consumer: { condition: service_started }
+      pollers: { condition: service_started }
 
 volumes:
   pgdata:

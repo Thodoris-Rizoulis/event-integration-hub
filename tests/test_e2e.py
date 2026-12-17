@@ -18,18 +18,21 @@ from hub.consumer import producer_forward
 from hub.dlq import read_all, replay, select
 from hub.events import make_event_id
 from hub.kafka import start_producer
+from hub.lag import consumer_lag
 from hub.send import send
 from tests.conftest import stripe_event
 
 BASE_URL = os.getenv("E2E_BASE_URL")
 ERP_URL = os.getenv("E2E_ERP_URL", "http://localhost:8080")
+GMAIL_URL = os.getenv("E2E_GMAIL_URL", "http://localhost:8081")
 pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not BASE_URL, reason="E2E_BASE_URL not set")]
 
 
 async def post_stripe(body: dict, times: int = 1) -> list[httpx.Response]:
     """Signed like Stripe would, with the secret the ingest uses."""
     raw = json.dumps(body).encode()
-    return await send(BASE_URL, "stripe", raw, os.environ.get("HUB_STRIPE_WEBHOOK_SECRET", ""), times)
+    return await send(BASE_URL, "stripe", raw, os.environ.get("HUB_STRIPE_WEBHOOK_SECRET", ""), times,
+                      retries_on_503=5)
 
 
 async def erp_applies(event_id) -> int:
@@ -171,5 +174,75 @@ async def test_poison_downstream_goes_to_dlq_and_replay_applies_once():
         assert await conn.fetchval("SELECT applied_events FROM entity_state WHERE subject = $1",
                                    f"customer:{customer}") == 1
         assert await erp_applies(event_id) == 1
+    finally:
+        await conn.close()
+
+
+async def test_slow_downstream_builds_lag_then_catches_up_with_nothing_lost():
+    """M3 demo as a test: the ERP gets slow, consumer lag grows (partitions pause instead of buffering without
+    bound), nothing is dropped, and everything is applied exactly once after the ERP recovers."""
+    run = uuid4().hex[:8]
+    n = 180
+    settings = Settings()
+    async with httpx.AsyncClient(base_url=ERP_URL) as erp:
+        before = (await erp.get("/admin/stats")).json()["faults"]
+        await erp.post("/admin/faults", json={**before, "latency_ms": 100})
+        try:
+            bodies = [stripe_event(f"evt_{run}_{i}", customer=f"cus_{run}_{i}") for i in range(n)]
+            sem = asyncio.Semaphore(20)
+
+            async def post(body):
+                async with sem:
+                    return (await post_stripe(body))[0].status_code
+
+            assert set(await asyncio.gather(*(post(b) for b in bodies))) == {202}
+            peak = 0
+            for _ in range(40):  # up to ~10 s: watch the lag build up
+                peak = max(peak, sum((await consumer_lag(settings, settings.consumer_name, settings.topic)).values()))
+                if peak >= 30:
+                    break
+                await asyncio.sleep(0.25)
+            assert peak >= 30, f"consumer lag never built up (peak {peak})"
+        finally:
+            await erp.post("/admin/faults", json=before)  # downstream recovers
+
+    conn = await asyncpg.connect(os.environ["HUB_DATABASE_URL"])
+    try:
+        query = "SELECT count(*) AS n, sum(applied_events) AS total FROM entity_state WHERE subject LIKE $1"
+        deadline = asyncio.get_running_loop().time() + 60
+        while True:
+            row = await conn.fetchrow(query, f"customer:cus_{run}_%")
+            if row["n"] == n or asyncio.get_running_loop().time() > deadline:
+                break
+            await asyncio.sleep(0.5)
+        assert row["n"] == n and row["total"] == n  # none lost, none applied twice
+    finally:
+        await conn.close()
+    for i in (0, n // 2, n - 1):
+        assert await erp_applies(make_event_id("stripe", f"evt_{run}_{i}")) == 1
+
+
+async def test_gmail_and_erp_pollers_feed_the_pipeline():
+    async with httpx.AsyncClient(base_url=GMAIL_URL) as gmail:
+        msg = (await gmail.post("/admin/messages", json={"sender": "e2e@example.com", "subject": "poll me"})).json()
+    thread = msg["messages"][0]["threadId"]
+    async with httpx.AsyncClient(base_url=ERP_URL) as erp:
+        order = (await erp.post("/admin/orders", json={"total": 42.5})).json()["orders"][0]
+        await erp.post("/admin/orders", json={"id": order["id"], "status": "paid", "total": 42.5})
+
+    conn = await asyncpg.connect(os.environ["HUB_DATABASE_URL"])
+    try:
+        mail = await wait_for(conn, "SELECT data FROM entity_state WHERE source = 'gmail' AND subject = $1",
+                              f"thread:{thread}", timeout=30)
+        assert mail is not None and json.loads(mail["data"])["subject"] == "poll me"  # plain connection: jsonb is text
+        row = await wait_for(conn, "SELECT last_type, data, applied_events FROM entity_state "
+                                   "WHERE source = 'erp' AND subject = $1 AND data->>'status' = 'paid'",
+                             f"order:{order['id']}", timeout=30)
+        assert row is not None, "the paid order never arrived"
+        assert row["last_type"] == "order.updated"
+        # A poller sees state, not a change log: if both versions changed between two polls, only v2 is seen.
+        assert row["applied_events"] in (1, 2)
+        checkpoints = {r["name"] for r in await conn.fetch("SELECT name FROM poller_checkpoints")}
+        assert {"gmail:me", "erp:orders"} <= checkpoints
     finally:
         await conn.close()

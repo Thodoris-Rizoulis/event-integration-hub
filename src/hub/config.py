@@ -11,11 +11,24 @@ class Settings(BaseSettings):
     topic: str = "events.v1"
     topic_partitions: int = 3
 
-    relay_batch_size: int = 100
+    # Relay: batch size adapts between min and max (doubles while batches come back full, see relay.py)
+    relay_batch_min: int = 20
+    relay_batch_max: int = 500
+    relay_target_publish_s: float = 1.0  # a batch slower than this halves the next one
     relay_poll_interval_s: float = 0.2
 
     consumer_name: str = "entity-sync"
     consumer_max_records: int = 100
+    # Per-partition in-process queue: pause() the partition at this many queued records, resume() at half
+    consumer_queue_size: int = 50
+    consumer_commit_interval_s: float = 1.0
+    consumer_shutdown_grace_s: float = 10.0
+
+    # Backpressure on the outbox (ingest answers 503, pollers wait) when either limit is passed
+    outbox_max_backlog: int = 5000  # unpublished rows
+    outbox_max_age_s: float = 30.0  # age of the oldest unpublished row
+    outbox_lag_refresh_s: float = 1.0  # how long a lag reading is reused
+    ingest_retry_after_s: int = 5
 
     # Retries (consumer)
     retry_in_place_attempts: int = 3
@@ -27,6 +40,16 @@ class Settings(BaseSettings):
     # Downstream ERP; empty = no downstream call
     erp_url: str = ""
     erp_timeout_s: float = 5.0
+
+    # Pollers (empty url = poller off)
+    gmail_url: str = ""
+    gmail_user: str = "me"
+    gmail_poll_interval_s: float = 2.0
+    gmail_page_size: int = 100
+    gmail_fetch_concurrency: int = 8  # parallel messages.get calls
+    erp_poll_interval_s: float = 2.0
+    erp_poll_page_size: int = 100
+    poller_initial_sync_max: int = 500  # messages taken on a full (re)sync
 
     # Webhook signatures
     stripe_webhook_secret: str = ""

@@ -1,0 +1,35 @@
+{
+  "id": "evt_1QfZx2LkdIwHu7ix0Sk9aB3c",
+  "object": "event",
+  "api_version": "2024-06-20",
+  "created": 1765900000,
+  "data": {
+    "object": {
+      "id": "cus_RYhq7bEMk0aBcD",
+      "object": "customer",
+      "address": null,
+      "balance": 0,
+      "created": 1765899990,
+      "currency": null,
+      "default_source": null,
+      "delinquent": false,
+      "description": "(created by Stripe CLI)",
+      "email": null,
+      "invoice_prefix": "A1B2C3D4",
+      "invoice_settings": {"custom_fields": null, "default_payment_method": null, "footer": null, "rendering_options": null},
+      "livemode": false,
+      "metadata": {"foo": "bar"},
+      "name": null,
+      "phone": null,
+      "preferred_locales": [],
+      "shipping": null,
+      "tax_exempt": "none",
+      "test_clock": null
+    },
+    "previous_attributes": {"metadata": {"foo": null}}
+  },
+  "livemode": false,
+  "pending_webhooks": 2,
+  "request": {"id": "req_Ab12Cd34Ef56Gh", "idempotency_key": "4f0c3c9e-0a8b-4a65-9a7e-2c1d3b4a5e6f"},
+  "type": "customer.updated"
+}

@@ -18,9 +18,8 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 
 async def create_pool(dsn: str | None = None, **kwargs) -> asyncpg.Pool:
-    return await asyncpg.create_pool(
-        dsn or get_settings().database_url, init=_init_connection, min_size=1, max_size=10, **kwargs
-    )
+    kwargs = {"min_size": 1, "max_size": 10, **kwargs}
+    return await asyncpg.create_pool(dsn or get_settings().database_url, init=_init_connection, **kwargs)
 
 
 async def migrate(pool: asyncpg.Pool) -> None:

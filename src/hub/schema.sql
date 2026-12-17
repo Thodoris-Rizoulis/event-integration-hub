@@ -1,6 +1,7 @@
 -- Idempotent DDL, applied by `python -m hub.db migrate`.
 
--- Raw webhook as received (audit / replay). Written in the same transaction as the outbox row.
+-- Raw inbound record as received (audit / replay): webhooks, and items read by the pollers.
+-- Written in the same transaction as the outbox row.
 CREATE TABLE IF NOT EXISTS inbound_webhooks (
     event_id        uuid PRIMARY KEY,
     source          text        NOT NULL,
@@ -47,4 +48,12 @@ CREATE TABLE IF NOT EXISTS entity_state (
     applied_events   integer     NOT NULL DEFAULT 1,  -- proves exactly-once application
     updated_at       timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (source, subject)
+);
+
+-- Poller cursors. Advanced in the same transaction as the outbox rows of the page that was read, so a crash
+-- re-reads the page (duplicates are dropped by the unique keys) and never skips one.
+CREATE TABLE IF NOT EXISTS poller_checkpoints (
+    name       text        PRIMARY KEY,
+    cursor     jsonb       NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
 );

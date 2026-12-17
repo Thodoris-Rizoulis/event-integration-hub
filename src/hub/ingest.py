@@ -1,4 +1,7 @@
-"""Webhook ingest: FastAPI (async). Writes raw webhook + outbox event in one transaction, then answers."""
+"""Webhook ingest: FastAPI (async). Writes raw webhook + outbox event in one transaction, then answers.
+
+When the outbox lags (relay or Kafka behind), it sheds load with `503 Retry-After` before writing anything.
+"""
 
 import json
 import logging
@@ -8,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from opentelemetry import trace
 
+from hub.backpressure import Limits, OutboxMonitor
 from hub.config import get_settings
 from hub.db import create_pool
 from hub.events import NORMALIZERS, InvalidWebhook
@@ -26,13 +30,17 @@ def create_app(
     dsn: str | None = None,
     secrets: dict[str, str] | None = None,
     tolerance_s: int = DEFAULT_TOLERANCE_S,
+    limits: Limits | None = None,
+    retry_after_s: int = 5,
 ) -> FastAPI:
-    """`secrets` maps source -> webhook secret; a source with a secret only accepts signed requests."""
+    """`secrets` maps source -> webhook secret; a source with a secret only accepts signed requests.
+    `limits`: outbox lag above which requests get 503 (None = never shed load)."""
     secrets = {k: v for k, v in (secrets or {}).items() if v}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.pool = await create_pool(dsn)
+        app.state.monitor = OutboxMonitor(app.state.pool, limits) if limits else None
         try:
             yield
         finally:
@@ -59,6 +67,15 @@ def create_app(
             except InvalidSignature as exc:
                 log.warning("rejected %s webhook: %s", source, exc)
                 raise HTTPException(401, "invalid signature") from None
+        monitor: OutboxMonitor | None = request.app.state.monitor
+        if monitor is not None and (lag := await monitor.overloaded()):
+            log.warning("shedding %s webhook: outbox backlog %d, oldest %.1fs", source, lag.backlog, lag.oldest_age_s)
+            trace.get_current_span().set_attribute("ingest.shed", True)
+            return JSONResponse(
+                {"error": "backpressure", "backlog": lag.backlog, "oldest_age_s": round(lag.oldest_age_s, 1)},
+                status_code=503,
+                headers={"Retry-After": str(retry_after_s)},
+            )
         try:
             body = json.loads(raw)
         except ValueError:
@@ -98,7 +115,12 @@ def build() -> FastAPI:
                            "or HUB_REQUIRE_SIGNATURES=false")
     for src in missing:
         log.warning("signature verification is OFF for source %s", src)
-    app = create_app(secrets=settings.webhook_secrets, tolerance_s=settings.signature_tolerance_s)
+    app = create_app(
+        secrets=settings.webhook_secrets,
+        tolerance_s=settings.signature_tolerance_s,
+        limits=Limits(settings.outbox_max_backlog, settings.outbox_max_age_s, settings.outbox_lag_refresh_s),
+        retry_after_s=settings.ingest_retry_after_s,
+    )
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
     FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz")

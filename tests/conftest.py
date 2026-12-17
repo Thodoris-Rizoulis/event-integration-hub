@@ -48,7 +48,7 @@ async def pool():
     await _ensure_test_db()
     pool = await create_pool(TEST_DSN)
     async with pool.acquire() as conn:
-        await conn.execute("TRUNCATE inbound_webhooks, outbox, processed_events, entity_state")
+        await conn.execute("TRUNCATE inbound_webhooks, outbox, processed_events, entity_state, poller_checkpoints")
     yield pool
     await pool.close()
 

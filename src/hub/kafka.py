@@ -55,14 +55,23 @@ async def start_producer(settings: Settings) -> AIOKafkaProducer:
     return producer
 
 
-async def start_consumer(settings: Settings, topic: str, group_id: str) -> AIOKafkaConsumer:
-    consumer = AIOKafkaConsumer(
-        topic,
+def new_consumer(settings: Settings, group_id: str) -> AIOKafkaConsumer:
+    """Not started yet: subscribe() it (with a rebalance listener), then `await start_client(consumer)`."""
+    return AIOKafkaConsumer(
         bootstrap_servers=settings.kafka_bootstrap,
         group_id=group_id,
         enable_auto_commit=False,  # we commit only after the DB transaction committed
         auto_offset_reset="earliest",
         isolation_level="read_committed",
     )
+
+
+async def start_client(client, what: str = "consumer") -> None:
+    await _retry_start(client, what)
+
+
+async def start_consumer(settings: Settings, topic: str, group_id: str) -> AIOKafkaConsumer:
+    consumer = new_consumer(settings, group_id)
+    consumer.subscribe([topic])
     await _retry_start(consumer, "consumer")
     return consumer

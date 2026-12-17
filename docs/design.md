@@ -11,13 +11,14 @@ fully observable, running on Kubernetes.
 ## Architecture
 
 ```
- Stripe / ERP / generic          (later: Gmail + ERP pollers)
-        │ HTTP POST /webhooks/{source}
-        ▼
- ┌──────────────┐   one DB transaction   ┌─────────────────────────────┐
- │ ingest       │ ─────────────────────▶ │ PostgreSQL                   │
- │ FastAPI,async│  inbound_webhooks +    │  inbound_webhooks (raw)      │
- └──────────────┘  outbox row            │  outbox (normalized events)  │
+ Stripe (CLI) / generic                  Gmail API (mock), ERP orders
+        │ HTTP POST /webhooks/{source}            │ polled
+        ▼                                         ▼
+ ┌──────────────┐   one DB transaction   ┌─────────────────────────────┐   ┌──────────────┐
+ │ ingest       │ ─────────────────────▶ │ PostgreSQL                   │◀──│ pollers      │ page + cursor
+ │ FastAPI,async│  inbound_webhooks +    │  inbound_webhooks (raw)      │   │ asyncio tasks│ in one tx
+ └──────────────┘  outbox row            │  outbox (normalized events)  │   └──────────────┘
+                                         │  poller_checkpoints          │
                                          │  processed_events (dedup)    │
  ┌──────────────┐  SELECT … FOR UPDATE   │  entity_state (projection)   │
  │ relay        │ ◀── SKIP LOCKED ────── │                              │
@@ -30,11 +31,11 @@ fully observable, running on Kubernetes.
  │ topic events.v1, key = source|subject         │ asyncio       │
  └──────────────┘                                └──────────────┘
 
- Traces: ingest → relay → consumer share one trace (W3C traceparent stored in the outbox row,
+ Traces: ingest (or a poll) → relay → consumer share one trace (W3C traceparent stored in the outbox row,
  copied into Kafka headers). Exported over OTLP to Jaeger (later: OTel Collector → Tempo/Jaeger).
 ```
 
-All three services are one Python package (`hub`) and one Docker image with different commands.
+All services (ingest, relay, consumer, pollers, mocks) are one Python package (`hub`) and one Docker image with different commands.
 
 ## Decisions
 
@@ -144,6 +145,61 @@ nothing stored. Secrets come from `HUB_STRIPE_WEBHOOK_SECRET` / `HUB_GENERIC_WEB
 `HUB_REQUIRE_SIGNATURES=true` (default) the ingest refuses to start if one is missing.
 `python -m hub.send` signs and posts a payload for local testing.
 
+## Pollers (milestone 3)
+
+`python -m hub.pollers` runs one asyncio task per configured poller (`asyncio.TaskGroup`). Each keeps a cursor in
+`poller_checkpoints` and writes every page of changes **in one transaction with the cursor update**:
+
+| Crash point | Effect |
+|---|---|
+| before the commit | no outbox rows, cursor unchanged → the page is read again |
+| after the commit | the next poll starts after the page |
+| page read twice (resync, overlap, two instances) | the unique `(source, idempotency_key)` drops repeats |
+
+- **Cursor = compare-and-set** (`UPDATE … WHERE cursor = <old>`): if two instances run by mistake, the slower one's
+  transaction rolls back (`CheckpointConflict`) instead of moving the cursor backwards.
+- **Gmail** (a mock with the Gmail REST shapes; no OAuth): first run = full sync (`messages.list`, capped by
+  `HUB_POLLER_INITIAL_SYNC_MAX`) with the cursor taken from `profile.historyId` *before* listing, then incremental
+  `history.list?startHistoryId=…`. Mid-pagination the cursor is the last history record read. `404` (history
+  expired) → full resync, deduplicated. `messages.get` runs with bounded concurrency (`asyncio.Semaphore`,
+  `HUB_GMAIL_FETCH_CONCURRENCY`); a message deleted before it is fetched is skipped. Event id = `gmail:<mailbox>:<id>`,
+  subject = `thread:<threadId>`.
+- **ERP orders**: keyset pagination over `(updated_at, id)`, so rows sharing a timestamp across a page boundary are
+  neither skipped nor repeated (a plain `updated_at > cursor` would skip them). One event per order version
+  (`order:<id>:v<version>`). A poller sees *state*, not a change log: two updates between polls give one event.
+  Events from the ERP are never synced back to it.
+- Each poll is one trace (`<poller> poll`), carried through the outbox to the relay and the consumer.
+
+## Backpressure (milestone 3)
+
+| Where | Signal | Reaction |
+|---|---|---|
+| Consumer | a partition's in-process queue reaches `HUB_CONSUMER_QUEUE_SIZE` (slow downstream) | `pause()` that partition; `resume()` at half |
+| Ingest | outbox lag: unpublished rows > `HUB_OUTBOX_MAX_BACKLOG` or oldest > `HUB_OUTBOX_MAX_AGE_S` | `503` + `Retry-After`, nothing stored |
+| Pollers | same outbox lag | skip the cycle / stop between pages; cursor stays |
+| Relay | how full and how slow the last batch was | batch size doubles while full (up to max), halves when slow or drained |
+
+- **Consumer:** one fetcher calls `getmany()` and fills one bounded `asyncio.Queue` per partition; one worker task
+  per partition handles records in order (partitions in parallel). Pausing instead of blocking keeps the fetcher
+  polling, so the consumer keeps its group membership (`max.poll.interval.ms`) and other partitions keep moving;
+  memory is bounded by `queue_size + max_records` per partition; Kafka holds the rest. Workers commit offsets
+  after handling (every `HUB_CONSUMER_COMMIT_INTERVAL_S` and when the queue runs empty). An infrastructure error
+  drops the partition's queue, seeks back to the failed record and ignores stale prefetched records until that
+  offset comes back. On rebalance the revoked partitions' workers are cancelled and their done offsets committed;
+  cancelling mid-record is safe because processing is idempotent.
+- **Ingest/pollers:** the lag reading (`backpressure.OutboxMonitor`) is one query on the partial index, counted
+  only up to the limit + 1, and reused for `HUB_OUTBOX_LAG_REFRESH_S` (1 s) by all requests of a process, so the
+  limit is soft. Webhook senders retry 503s (Stripe does; `hub.send` honours `Retry-After`), so shedding loses
+  nothing.
+- `python -m hub.lag [--watch N]` prints the outbox backlog and the consumer lag per partition.
+
+## Stripe (milestone 3)
+
+The ingest already verifies the Stripe scheme on the raw bytes; `stripe listen` adds a `v0` signature, which is
+ignored. Objects without an id (e.g. `balance`) use the object type as subject. The compose profile `stripe` runs
+`stripe/stripe-cli` with `listen --forward-to http://ingest:8000/webhooks/stripe`; it needs a **test-mode** key in
+`.env` (`STRIPE_API_KEY`) and the printed `whsec_…` as `STRIPE_WEBHOOK_SECRET`.
+
 ## Repo layout
 
 ```
@@ -152,10 +208,14 @@ src/hub/
   db.py            asyncpg pool, migrations
   schema.sql       tables
   events.py        envelope + per-source normalizers
-  outbox.py        ingest write (raw + outbox in one tx)
+  outbox.py        outbox write (raw + outbox row in one tx), used by ingest and pollers
   ingest.py        FastAPI app
   relay.py         outbox → Kafka worker
-  consumer.py      Kafka → idempotent processor, retries, retry topic, DLQ
+  consumer.py      Kafka → partition workers (pause/resume) → idempotent processor, retries, retry topic, DLQ
+  backpressure.py  outbox lag reading and limits
+  pollers.py       Gmail + ERP order pollers, checkpoints
+  gmail_mock.py    Gmail-shaped mock API
+  lag.py           CLI: outbox + consumer lag
   errors.py        failure classes (transient / permanent)
   signing.py       webhook HMAC signatures
   send.py          CLI: sign + post a webhook
