@@ -1,0 +1,167 @@
+"""Outbox relay: polls unpublished outbox rows and publishes them to Kafka (at-least-once).
+
+One iteration, inside one DB transaction:
+  1. SELECT a batch FOR UPDATE SKIP LOCKED (several relays never take the same rows),
+  2. publish every row and wait for all acks,
+  3. mark them published and commit.
+If publishing fails the transaction rolls back and the rows are retried with backoff.
+If the process dies after the acks but before the commit, the rows are published again:
+duplicates are expected downstream and the consumer drops them.
+"""
+
+import asyncio
+import json
+import logging
+import random
+import signal
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+from aiokafka import AIOKafkaProducer
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
+
+from hub.config import Settings, get_settings
+from hub.db import create_pool
+from hub.kafka import ensure_topic, start_producer
+from hub.telemetry import (
+    context_from_headers,
+    current_trace_headers,
+    kafka_headers,
+    setup_telemetry,
+    shutdown_telemetry,
+)
+
+log = logging.getLogger(__name__)
+tracer = trace.get_tracer("hub.relay")
+
+
+@dataclass(frozen=True)
+class OutboxRow:
+    event_id: UUID
+    kafka_key: str
+    payload: dict[str, Any]
+    trace_headers: dict[str, str]
+
+
+Publisher = Callable[[list[OutboxRow]], Awaitable[None]]
+
+
+class Relay:
+    def __init__(self, pool: asyncpg.Pool, publish: Publisher, batch_size: int = 100):
+        self.pool = pool
+        self.publish = publish
+        self.batch_size = batch_size
+
+    async def run_once(self) -> int:
+        """Publish one batch. Returns how many rows were published (0 = outbox empty)."""
+        rows: list[OutboxRow] = []
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                records = await conn.fetch(
+                    """
+                    SELECT event_id, kafka_key, payload, trace_headers
+                    FROM outbox
+                    WHERE published_at IS NULL
+                    ORDER BY created_at
+                    LIMIT $1
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    self.batch_size,
+                )
+                if not records:
+                    return 0
+                rows = [OutboxRow(**dict(r)) for r in records]
+                await self.publish(rows)  # raises -> rollback, rows stay unpublished
+                await conn.execute(
+                    "UPDATE outbox SET published_at = now(), publish_attempts = publish_attempts + 1 "
+                    "WHERE event_id = ANY($1::uuid[])",
+                    [r.event_id for r in rows],
+                )
+            return len(rows)
+        except Exception:
+            if rows:
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE outbox SET publish_attempts = publish_attempts + 1 WHERE event_id = ANY($1::uuid[])",
+                        [r.event_id for r in rows],
+                    )
+            raise
+
+    async def run(self, stop: asyncio.Event, poll_interval: float = 0.2, max_backoff: float = 30.0) -> None:
+        failures = 0
+        while not stop.is_set():
+            try:
+                published = await self.run_once()
+                failures = 0
+            except Exception:
+                failures += 1
+                delay = min(max_backoff, 0.5 * 2**failures) * random.uniform(0.5, 1.0)  # backoff + jitter
+                log.exception("publish failed (%d in a row), retrying in %.1fs", failures, delay)
+                await _sleep_or_stop(stop, delay)
+                continue
+            if published:
+                log.info("published %d events", published)
+            else:
+                await _sleep_or_stop(stop, poll_interval)  # empty outbox: don't hammer the DB
+
+
+async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except TimeoutError:
+        pass
+
+
+def kafka_publisher(producer: AIOKafkaProducer, topic: str) -> Publisher:
+    async def publish(rows: list[OutboxRow]) -> None:
+        futures = []
+        for row in rows:
+            parent = context_from_headers(row.trace_headers)
+            with tracer.start_as_current_span(f"{topic} publish", context=parent, kind=SpanKind.PRODUCER) as span:
+                span.set_attribute("messaging.system", "kafka")
+                span.set_attribute("messaging.destination.name", topic)
+                span.set_attribute("event.id", str(row.event_id))
+                futures.append(
+                    await producer.send(
+                        topic,
+                        key=row.kafka_key.encode(),
+                        value=json.dumps(row.payload).encode(),
+                        headers=kafka_headers(current_trace_headers()),
+                    )
+                )
+        await asyncio.gather(*futures)  # wait for every broker ack before marking published
+
+    return publish
+
+
+async def main(settings: Settings | None = None) -> None:
+    settings = settings or get_settings()
+    logging.basicConfig(level=logging.INFO)
+    setup_telemetry("hub-relay")
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:  # Windows
+            pass
+
+    await ensure_topic(settings)
+    pool = await create_pool(settings.database_url)
+    producer = await start_producer(settings)
+    try:
+        relay = Relay(pool, kafka_publisher(producer, settings.topic), settings.relay_batch_size)
+        log.info("relay started")
+        await relay.run(stop, settings.relay_poll_interval_s)
+    finally:
+        await producer.stop()
+        await pool.close()
+        shutdown_telemetry()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,102 @@
+name: event-hub
+
+x-hub: &hub
+  build: { context: ., target: base }
+  image: event-hub:dev
+  environment: &hub-env
+    HUB_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/hub
+    HUB_KAFKA_BOOTSTRAP: kafka:9092
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hub}
+      POSTGRES_DB: hub
+    ports: ["5433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub -d hub"]
+      interval: 2s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports: ["29092:29092"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    ports: ["16686:16686"]   # UI; OTLP 4317/4318 stay inside the network
+
+  migrate:
+    <<: *hub
+    command: ["python", "-m", "hub.db"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  ingest:
+    <<: *hub
+    command: ["uvicorn", "hub.ingest:build", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      retries: 20
+
+  relay:
+    <<: *hub
+    command: ["python", "-m", "hub.relay"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      kafka: { condition: service_healthy }
+
+  consumer:
+    <<: *hub
+    command: ["python", "-m", "hub.consumer"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      kafka: { condition: service_healthy }
+
+  # docker compose --profile test run --rm tests
+  tests:
+    <<: *hub
+    build: { context: ., target: test }
+    image: event-hub:test
+    profiles: [test]
+    restart: "no"
+    environment:
+      <<: *hub-env
+      TEST_ADMIN_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/postgres
+      E2E_BASE_URL: http://ingest:8000
+      OTEL_SDK_DISABLED: "true"
+    depends_on:
+      postgres: { condition: service_healthy }
+      ingest: { condition: service_healthy }
+
+volumes:
+  pgdata:
