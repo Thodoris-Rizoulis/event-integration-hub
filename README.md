@@ -14,7 +14,7 @@ shared VPS, and chaos and load tests run there: [Chaos](#chaos-zero-loss-zero-do
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     stripe["Stripe / Stripe CLI<br/>signed webhooks"] -->|POST /webhooks| ingest
     gmail["Gmail API (mock)"] -.->|polled| pollers
     erpo["ERP orders"] -.->|polled| pollers
