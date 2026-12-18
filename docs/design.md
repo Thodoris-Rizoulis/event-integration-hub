@@ -266,6 +266,9 @@ One Helm chart, `deploy/helm/event-hub`, installs the whole stack into one names
 - **Secrets:** the chart only references a Secret (`existingSecret`, default `event-hub`) holding the database
   password and the webhook secrets. It is created with `kubectl create secret` from values outside git; nothing
   secret is in `values.yaml`.
+- **Images without a public registry:** a registry pod on the host network, bound to `127.0.0.1:5005`, with
+  containerd pointed at it through `/etc/rancher/k3s/registries.yaml`. Images are built and pushed on the VPS,
+  so upgrades need no sudo and no registry credentials, and nothing outside the node can reach the registry.
 - **No public exposure:** Traefik and ServiceLB are disabled on the k3s server, because the VPS's nginx already owns
   80/443. Grafana, Jaeger and the ingest are reached with `kubectl port-forward` over an SSH tunnel. Publishing the
   ingest for real Stripe webhooks would be one nginx location to a NodePort; not done.

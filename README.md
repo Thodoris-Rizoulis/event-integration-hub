@@ -4,8 +4,8 @@ Event-driven integration hub: webhooks and pollers → normalized events → ide
 nothing and process nothing twice. Python 3.12 + asyncio, PostgreSQL transactional outbox, Kafka, OpenTelemetry,
 Prometheus and Grafana, deployed with Helm on k3s. The last milestone adds chaos and load tests.
 
-**Status:** milestone 5 of 6 in progress (2026-12-18): the Helm chart runs on a local k3s cluster; the VPS
-install is next. Done so far: signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
+**Status:** milestone 5 of 6 done (2026-12-18): the Helm chart runs on k3s on a shared VPS. Done so
+far: signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
 mock, ERP orders) → outbox → Kafka → idempotent consumer that syncs a downstream ERP, with retries, a retry topic,
 a DLQ and replay, backpressure end to end, traces through an OTel Collector, Prometheus metrics with exemplars,
 a provisioned Grafana dashboard and tested alert rules, and one Helm chart for the whole stack.
@@ -232,6 +232,25 @@ Verified on a local k3s v1.37 cluster (k3s in Docker, same versions as the VPS p
 What the cluster run turned up: Grafana 13 needs more than 256 MiB while it starts (at that limit it thrashed and
 never got Ready), and a `kubectl scale` makes the next `helm upgrade` fail under Helm 4's server-side apply, so
 scaling goes through Helm values.
+
+### On the VPS
+
+The same chart runs on a shared Hostinger VPS (2 vCPU, 8 GB, Ubuntu 26.04) next to four live sites behind nginx,
+on k3s v1.37.4 without Traefik or ServiceLB. Nothing is exposed: the firewall allows only 22/80/443, the image
+registry is a pod bound to `127.0.0.1:5005`, and the UIs are reached with `kubectl port-forward` over SSH. The
+secret is generated on the server with `openssl rand`. Steps: [deploy/k3s/README.md](deploy/k3s/README.md).
+
+- All 13 pods Ready after `helm upgrade --install ... --wait`; the 111 tests pass as a pod inside the cluster.
+- Consumers scaled 1 → 3 → 2 through Helm during 5 minutes of load (7,440 signed webhooks at ~25/s): 7,440 events
+  processed exactly once (no event id applied twice), nothing left in the outbox, and the ERP mock saw at most
+  one apply per idempotency key.
+- The live sites answered the same before and after the install (same HTTP codes), and the node still had
+  ~3.5 GB of memory available with the hub running.
+
+![Partitions and applied rate per consumer pod on the VPS](docs/img/k8s-vps-rebalance.png)
+
+One thing the VPS turned up: a pod that sets only a CPU limit gets a request of the same size, and a 1-core request
+did not fit next to the stack's 1.1 cores of requests on a 2-core node. Ad-hoc pods (tests, load) set small requests.
 
 ## Tests
 
