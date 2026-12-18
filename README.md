@@ -2,12 +2,13 @@
 
 Event-driven integration hub: webhooks and pollers → normalized events → idempotent consumers, built to lose
 nothing and process nothing twice. Python 3.12 + asyncio, PostgreSQL transactional outbox, Kafka, OpenTelemetry,
-Prometheus and Grafana. Later milestones add k3s + Helm, and chaos and load tests.
+Prometheus and Grafana, deployed with Helm on k3s. The last milestone adds chaos and load tests.
 
-**Status:** milestone 4 of 6 done (2026-12-18): signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
+**Status:** milestone 5 of 6 in progress (2026-12-18): the Helm chart runs on a local k3s cluster; the VPS
+install is next. Done so far: signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
 mock, ERP orders) → outbox → Kafka → idempotent consumer that syncs a downstream ERP, with retries, a retry topic,
 a DLQ and replay, backpressure end to end, traces through an OTel Collector, Prometheus metrics with exemplars,
-a provisioned Grafana dashboard and tested alert rules.
+a provisioned Grafana dashboard and tested alert rules, and one Helm chart for the whole stack.
 See [docs/design.md](docs/design.md) and [docs/milestones.md](docs/milestones.md).
 
 ## How it works
@@ -195,12 +196,42 @@ relay publish → consumer (dedup insert, state update) → the ERP `PUT` with t
 trace context travels in the outbox row and the Kafka headers. Idle polling (the relay's outbox query, empty polls,
 health checks) is kept out of the traces; a poll that finds new mail or orders starts its own trace.
 
-Alert rules ([deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml)): service down, outbox lagging, consumer
+Alert rules ([alerts.yml](deploy/helm/event-hub/files/prometheus/alerts.yml)): service down, outbox lagging, consumer
 lag high, dead letters, ingest shedding load, poller stale, end-to-end p95 high. They are unit-tested:
 
 ```bash
-docker run --rm -v "$PWD/deploy/prometheus:/p" -w /p --entrypoint promtool prom/prometheus:v3.17.0 test rules alerts_test.yml
+docker run --rm -v "$PWD/deploy/helm/event-hub/files/prometheus:/p" -w /p --entrypoint promtool prom/prometheus:v3.17.0 test rules alerts_test.yml
 ```
+
+## Kubernetes (k3s + Helm)
+
+One chart, [deploy/helm/event-hub](deploy/helm/event-hub), installs everything into one namespace: Kafka (one
+KRaft node) and Postgres as StatefulSets with volumes, ingest (2 replicas, PDB), relay, consumer (HPA on CPU, 1 to
+3 pods for 3 partitions), pollers, the two mocks, the OTel Collector, Jaeger, Prometheus (pod discovery with a
+namespace-only Role) and Grafana. Every container has probes, requests and CPU/memory limits, runs as non-root
+with a read-only root filesystem where the image allows it, and migrations run as an init container. Secrets
+come from a Kubernetes Secret created outside the chart. The collector config, alert rules and dashboard are the
+same files compose uses. Setup on a VPS: [deploy/k3s/README.md](deploy/k3s/README.md).
+
+```bash
+helm install hub deploy/helm/event-hub -n event-hub          # after creating the namespace and secret
+helm upgrade hub deploy/helm/event-hub -n event-hub --reuse-values \
+  --set consumer.autoscaling.enabled=false --set consumer.replicas=3   # scale consumers through Helm
+```
+
+Verified on a local k3s v1.37 cluster (k3s in Docker, same versions as the VPS plan):
+
+- All pods come up Ready. The whole test suite (111 tests, including the e2e ones against the running stack and
+  the Prometheus check) passes when run as a pod inside the cluster.
+- Consumers scaled 1 → 3 → 2 during 4 minutes of load (5,975 signed webhooks at ~25/s): each rebalance moved
+  the partitions between pods, and the database shows 5,975 received, 5,975 processed exactly once, and an empty
+  outbox.
+
+![Partitions moving between consumer pods](docs/img/k8s-rebalance.png)
+
+What the cluster run turned up: Grafana 13 needs more than 256 MiB while it starts (at that limit it thrashed and
+never got Ready), and a `kubectl scale` makes the next `helm upgrade` fail under Helm 4's server-side apply, so
+scaling goes through Helm values.
 
 ## Tests
 
@@ -255,7 +286,9 @@ uv run pytest
 src/hub/   config, db + schema.sql, events (envelope + normalizers), signing, outbox, ingest, relay,
            consumer (partition workers, retries, retry topic, DLQ), backpressure, pollers, errors,
            erp (client), erp_mock, gmail_mock, dlq (CLI), send (CLI), lag (CLI), kafka, telemetry, metrics
-deploy/    otel-collector.yaml, prometheus/ (scrape config, alerts + tests), grafana/ (provisioning, dashboard)
+deploy/    helm/event-hub/ (chart; files/ = collector config, alerts + tests, Grafana provisioning + dashboard,
+           shared with compose), k3s/ (VPS setup), prometheus/prometheus.yml (compose scrape config),
+           grafana/build_dashboard.py
 tests/     unit, DB-backed and e2e tests
 docs/      design, milestones, screenshots
 ```

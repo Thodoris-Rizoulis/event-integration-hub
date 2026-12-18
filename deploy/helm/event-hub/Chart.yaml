@@ -1,0 +1,7 @@
+apiVersion: v2
+name: event-hub
+description: Event integration hub (webhooks and pollers -> outbox -> Kafka -> idempotent consumer) with its own
+  Kafka, Postgres and observability stack, sized for a small single-node k3s.
+type: application
+version: 0.5.0
+appVersion: "0.5.0"

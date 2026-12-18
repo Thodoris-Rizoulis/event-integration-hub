@@ -66,7 +66,7 @@ services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0
     command: ["--config=/etc/otelcol/config.yaml"]
-    volumes: ["./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+    volumes: ["./deploy/helm/event-hub/files/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
     depends_on: [jaeger]
 
   prometheus:
@@ -75,7 +75,9 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --enable-feature=exemplar-storage   # keep trace ids attached to histogram samples
       - --storage.tsdb.retention.time=2d
-    volumes: ["./deploy/prometheus:/etc/prometheus:ro"]
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/helm/event-hub/files/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports: ["9090:9090"]
 
   grafana:
@@ -89,8 +91,8 @@ services:
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     volumes:
-      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./deploy/helm/event-hub/files/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/helm/event-hub/files/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports: ["3000:3000"]
     depends_on: [prometheus, jaeger]
 

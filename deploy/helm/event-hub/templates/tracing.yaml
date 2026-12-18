@@ -1,0 +1,155 @@
+{{- /* Services -> OTLP -> otel-collector (memory limit, batching) -> Jaeger (in-memory, bounded). */}}
+{{- $o := .Values.observability }}
+{{- $jctx := dict "root" . "component" "jaeger" }}
+{{- $cctx := dict "root" . "component" "otel-collector" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jaeger
+  labels: {{- include "hub.labels" $jctx | nindent 4 }}
+data:
+  config.yaml: |
+    service:
+      extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [jaeger_storage_exporter]
+    extensions:
+      healthcheckv2:
+        use_v2: true
+        http: { endpoint: 0.0.0.0:13133 }
+      jaeger_query:
+        storage: { traces: mem }
+      jaeger_storage:
+        backends:
+          mem:
+            memory: { max_traces: {{ $o.jaeger.maxTraces }} }
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+    processors:
+      batch: {}
+    exporters:
+      jaeger_storage_exporter:
+        trace_storage: mem
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels: {{- include "hub.labels" $jctx | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: {{- include "hub.selector" $jctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $jctx | nindent 8 }}
+      annotations:
+        checksum/config: {{ $o.jaeger.maxTraces | toString | sha256sum | trunc 16 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: jaeger
+          image: {{ $o.jaeger.image }}
+          args: ["--config=/etc/jaeger/config.yaml"]
+          ports:
+            - { name: ui, containerPort: 16686 }
+            - { name: otlp-grpc, containerPort: 4317 }
+            - { name: health, containerPort: 13133 }
+          readinessProbe:
+            httpGet: { path: /status, port: health }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /status, port: health }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources: {{- toYaml $o.jaeger.resources | nindent 12 }}
+          securityContext: {{- include "hub.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/jaeger }
+      volumes:
+        - { name: config, configMap: { name: jaeger } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  labels: {{- include "hub.labels" $jctx | nindent 4 }}
+spec:
+  selector: {{- include "hub.selector" $jctx | nindent 4 }}
+  ports:
+    - { name: ui, port: 16686, targetPort: ui }
+    - { name: otlp-grpc, port: 4317, targetPort: otlp-grpc }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  labels: {{- include "hub.labels" $cctx | nindent 4 }}
+data:
+  config.yaml: |
+    {{- .Files.Get "files/otel-collector.yaml" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  labels: {{- include "hub.labels" $cctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "hub.selector" $cctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $cctx | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8888"
+        checksum/config: {{ .Files.Get "files/otel-collector.yaml" | sha256sum | trunc 16 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: otel-collector
+          image: {{ $o.collector.image }}
+          args: ["--config=/etc/otelcol/config.yaml"]
+          ports:
+            - { name: otlp-grpc, containerPort: 4317 }
+            - { name: otlp-http, containerPort: 4318 }
+            - { name: metrics, containerPort: 8888 }
+            - { name: health, containerPort: 13133 }
+          readinessProbe:
+            httpGet: { path: /, port: health }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /, port: health }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources: {{- toYaml $o.collector.resources | nindent 12 }}
+          securityContext: {{- include "hub.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/otelcol }
+      volumes:
+        - { name: config, configMap: { name: otel-collector } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  labels: {{- include "hub.labels" $cctx | nindent 4 }}
+spec:
+  selector: {{- include "hub.selector" $cctx | nindent 4 }}
+  ports:
+    - { name: otlp-grpc, port: 4317, targetPort: otlp-grpc }
+    - { name: otlp-http, port: 4318, targetPort: otlp-http }

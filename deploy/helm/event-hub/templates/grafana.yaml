@@ -1,0 +1,92 @@
+{{- $o := .Values.observability.grafana }}
+{{- $ctx := dict "root" . "component" "grafana" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+data:
+  datasources.yml: |
+    {{- .Files.Get "files/grafana/provisioning/datasources/datasources.yml" | nindent 4 }}
+  dashboards.yml: |
+    {{- .Files.Get "files/grafana/provisioning/dashboards/dashboards.yml" | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+data:
+  event-hub.json: |
+    {{- .Files.Get "files/grafana/dashboards/event-hub.json" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "hub.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $ctx | nindent 8 }}
+      annotations:
+        checksum/dashboards: {{ .Files.Get "files/grafana/dashboards/event-hub.json" | sha256sum | trunc 16 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: grafana
+          image: {{ $o.image }}
+          env:
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: {{ $o.anonymousViewer | quote }} }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer }
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ .Values.existingSecret }}, key: grafana-admin-password } }
+            - { name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /var/lib/grafana/dashboards/event-hub.json }
+            - { name: GF_NEWS_NEWS_FEED_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_PATHS_PROVISIONING, value: /etc/grafana/provisioning }
+            - { name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true" }   # no plugin downloads at start
+          ports:
+            - { name: http, containerPort: 3000 }
+          startupProbe:            # first start runs Grafana's DB migrations: can take a minute on a small node
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 20
+          resources: {{- toYaml $o.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/grafana }
+            - { name: dashboards, mountPath: /var/lib/grafana/dashboards }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources/datasources.yml, subPath: datasources.yml }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yml, subPath: dashboards.yml }
+      volumes:
+        - { name: data, emptyDir: {} }   # state is all provisioned; nothing to keep
+        - { name: dashboards, configMap: { name: grafana-dashboards } }
+        - { name: provisioning, configMap: { name: grafana-provisioning } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  selector: {{- include "hub.selector" $ctx | nindent 4 }}
+  ports:
+    - { name: http, port: 3000, targetPort: http }

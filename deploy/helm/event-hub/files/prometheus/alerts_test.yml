@@ -11,8 +11,13 @@ tests:
         values: "0 5 45 60 90"
       - series: 'hub_dlq_messages_total{error_type="TransientError"}'
         values: "0 0 0 1 1"
-      - series: 'hub_poller_last_success_timestamp_seconds{poller="gmail:me"}'
+      - series: 'hub_poller_last_success_timestamp_seconds{poller="gmail:me", instance="pollers-a"}'
         values: "0 60 60 60 60 60"  # last good poll at t=60s
+      # erp:orders: the old pod stopped at t=60s, the new pod polls every minute -> never stale
+      - series: 'hub_poller_last_success_timestamp_seconds{poller="erp:orders", instance="pollers-old"}'
+        values: "0 60 60 60 60 60"
+      - series: 'hub_poller_last_success_timestamp_seconds{poller="erp:orders", instance="pollers-new"}'
+        values: "_ _ 120 180 240 300"
     alert_rule_test:
       - eval_time: 1m
         alertname: HubServiceDown

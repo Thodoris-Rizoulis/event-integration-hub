@@ -1077,22 +1077,130 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Partitions per consumer instance",
+      "id": 21,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Scale the consumer and watch the group rebalance: each partition belongs to one instance",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count by (instance) (hub_consumer_lag{topic=\"events.v1\"})",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "exemplar": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Applied per consumer instance",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (instance) (rate(hub_consumer_events_total{outcome=\"applied\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "exemplar": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      }
+    },
+    {
       "type": "row",
       "title": "Retries, DLQ and downstream",
-      "id": 21,
+      "id": 23,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 48
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Retries",
-      "id": 22,
+      "id": 24,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1160,13 +1268,13 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 41
+        "y": 49
       }
     },
     {
       "type": "timeseries",
       "title": "Dead letters by error",
-      "id": 23,
+      "id": 25,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1214,13 +1322,13 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 41
+        "y": 49
       }
     },
     {
       "type": "timeseries",
       "title": "ERP latency by outcome",
-      "id": 24,
+      "id": 26,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1278,26 +1386,26 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 41
+        "y": 49
       }
     },
     {
       "type": "row",
       "title": "Pollers",
-      "id": 25,
+      "id": 27,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 49
+        "y": 57
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Polled events",
-      "id": 26,
+      "id": 28,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1345,13 +1453,13 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 50
+        "y": 58
       }
     },
     {
       "type": "timeseries",
       "title": "Polls by outcome",
-      "id": 27,
+      "id": 29,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1399,13 +1507,13 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 50
+        "y": 58
       }
     },
     {
       "type": "timeseries",
       "title": "Seconds since last good poll",
-      "id": 28,
+      "id": 30,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1417,7 +1525,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - hub_poller_last_success_timestamp_seconds",
+          "expr": "min by (poller) (time() - hub_poller_last_success_timestamp_seconds)",
           "legendFormat": "{{poller}}",
           "refId": "A",
           "exemplar": false
@@ -1453,31 +1561,31 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 50
+        "y": 58
       }
     },
     {
       "type": "row",
       "title": "Alerts, targets and trace pipeline",
-      "id": 29,
+      "id": 31,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 58
+        "y": 66
       },
       "panels": []
     },
     {
       "type": "stat",
       "title": "Firing alerts (Prometheus rules)",
-      "id": 30,
+      "id": 32,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Rules in deploy/prometheus/alerts.yml; empty = nothing firing",
+      "description": "Rules in deploy/helm/event-hub/files/prometheus/alerts.yml; empty = nothing firing",
       "targets": [
         {
           "datasource": {
@@ -1529,13 +1637,13 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 59
+        "y": 67
       }
     },
     {
       "type": "timeseries",
       "title": "Scrape targets up",
-      "id": 31,
+      "id": 33,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1583,13 +1691,13 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 59
+        "y": 67
       }
     },
     {
       "type": "timeseries",
       "title": "Spans through the OTel Collector",
-      "id": 32,
+      "id": 34,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1657,7 +1765,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 59
+        "y": 67
       }
     }
   ],

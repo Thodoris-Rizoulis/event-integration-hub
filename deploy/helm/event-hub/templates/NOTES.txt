@@ -1,0 +1,11 @@
+event-hub {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
+
+Nothing is exposed outside the cluster. Open the UIs with port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/grafana 3000:3000
+  kubectl -n {{ .Release.Namespace }} port-forward svc/jaeger 16686:16686
+  kubectl -n {{ .Release.Namespace }} port-forward svc/ingest 8000:8000
+
+Scale the consumers and watch the partitions move (Grafana > Consumer > Partitions per consumer instance).
+Scale through Helm, so Helm keeps owning the replica count (a kubectl scale makes the next upgrade conflict):
+  helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values \
+    --set consumer.autoscaling.enabled=false --set consumer.replicas=3

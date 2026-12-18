@@ -56,7 +56,7 @@ Built as planned: metrics in every service (incl. received → applied latency a
 exemplars linking latency panels to Jaeger traces, OTel Collector in front of Jaeger (Tempo not added), one
 provisioned dashboard generated from Python, 7 alert rules with `promtool` unit tests. No Alertmanager.
 
-## M5: Kubernetes (~4 days)
+## M5: Kubernetes (~4 days) (in progress)
 
 - Helm chart for ingest/relay/consumer (+ migrate Job), probes, resources, HPA for the consumer.
 - k3s on Teo's VPS; Kafka (Strimzi or single-node StatefulSet) and Postgres (CloudNativePG or a chart),
@@ -64,6 +64,11 @@ provisioned dashboard generated from Python, 7 alert rules with `promtool` unit 
 - kube-prometheus-stack (or a light Prometheus + Grafana) on the cluster.
 
 **Demo:** `helm install`, scale consumers, watch partitions rebalance in Grafana.
+
+Progress 2026-12-18: chart done and verified on a local k3s (all pods Ready, 111 tests pass inside the cluster,
+consumers rescaled 1 → 3 → 2 under load with zero loss). Chosen: plain StatefulSets for Kafka and Postgres
+(Strimzi / CloudNativePG cost too much memory on a shared 8 GB VPS), a light Prometheus + Grafana instead of
+kube-prometheus-stack. Left: the install on the VPS.
 
 ## M6: Chaos and load (~3-4 days)
 

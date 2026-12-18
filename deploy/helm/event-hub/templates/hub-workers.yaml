@@ -1,0 +1,77 @@
+{{- /* relay, consumer and pollers: Python workers with /metrics on 9100 and no HTTP API. */}}
+{{- $root := . }}
+{{- $workers := list
+  (dict "name" "relay" "module" "hub.relay" "cfg" .Values.relay "migrate" true)
+  (dict "name" "consumer" "module" "hub.consumer" "cfg" .Values.consumer "migrate" true)
+}}
+{{- if .Values.pollers.enabled }}
+{{- $workers = append $workers (dict "name" "pollers" "module" "hub.pollers" "cfg" .Values.pollers "migrate" true) }}
+{{- end }}
+{{- range $w := $workers }}
+{{- $ctx := dict "root" $root "component" $w.name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $w.name }}
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  {{- if eq $w.name "pollers" }}
+  replicas: 1
+  strategy: { type: Recreate }   # one poller at a time (the CAS checkpoints would make two safe, but wasteful)
+  {{- else if not (and (eq $w.name "consumer") $w.cfg.autoscaling.enabled) }}
+  replicas: {{ $w.cfg.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: {{- include "hub.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $ctx | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        checksum/env: {{ toJson $root.Values.hub.env | sha256sum | trunc 16 }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext: {{- include "hub.podSecurity" $root | nindent 8 }}
+      initContainers: {{- include "hub.migrateInit" $root | nindent 8 }}
+      containers:
+        - name: {{ $w.name }}
+          image: {{ include "hub.image" $root }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command: ["python", "-m", {{ $w.module | quote }}]
+          env: {{- include "hub.env" $root | nindent 12 }}
+          ports:
+            - { name: metrics, containerPort: 9100 }
+          # No HTTP API: the metrics endpoint shows the process is up and its event loop answers.
+          readinessProbe:
+            httpGet: { path: /metrics, port: metrics }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /metrics, port: metrics }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          resources: {{- toYaml $w.cfg.resources | nindent 12 }}
+          securityContext: {{- include "hub.containerSecurity" $root | nindent 12 }}
+{{- end }}
+{{- if .Values.consumer.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: consumer
+  labels: {{- include "hub.labels" (dict "root" . "component" "consumer") | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: consumer }
+  minReplicas: {{ .Values.consumer.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.consumer.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ .Values.consumer.autoscaling.targetCPUUtilizationPercentage }} }
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120   # each scale step is a group rebalance; don't flap
+{{- end }}

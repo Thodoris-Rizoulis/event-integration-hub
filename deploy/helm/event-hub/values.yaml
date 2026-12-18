@@ -1,0 +1,106 @@
+# Defaults are sized for a 2 vCPU / 8 GB VPS shared with other services: memory requests add up to about 2.6 GB,
+# and every container has a CPU limit so a busy pod can't starve the neighbours.
+
+image:
+  repository: event-hub
+  tag: dev
+  pullPolicy: IfNotPresent   # the image is imported into k3s's containerd, not pulled from a registry
+
+# Secret created outside the chart (never in git), with these keys:
+#   database-password, stripe-webhook-secret, generic-webhook-secret, grafana-admin-password
+# Example: deploy/k3s/README.md
+existingSecret: event-hub
+
+hub:
+  # Non-secret settings, passed to every hub pod as HUB_* environment variables (see src/hub/config.py).
+  env:
+    HUB_TOPIC_PARTITIONS: "3"
+    HUB_OUTBOX_MAX_BACKLOG: "5000"
+    HUB_OUTBOX_MAX_AGE_S: "30"
+    HUB_CONSUMER_QUEUE_SIZE: "50"
+    HUB_RETRY_BASE_S: "1.0"
+    HUB_RETRY_MAX_REDELIVERIES: "3"
+
+ingest:
+  replicas: 2
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+relay:
+  replicas: 1
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+consumer:
+  replicas: 1          # used when the HPA is off
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 3     # = partitions; a 4th consumer would get no partition
+    targetCPUUtilizationPercentage: 70
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+pollers:
+  enabled: true
+  resources:
+    requests: { cpu: 25m, memory: 96Mi }
+    limits: { cpu: 500m, memory: 192Mi }
+
+mocks:
+  erp:
+    latencyMs: 20
+    failureRate: 0
+  gmail:
+    latencyMs: 0
+    failureRate: 0
+  resources:
+    requests: { cpu: 25m, memory: 96Mi }
+    limits: { cpu: 500m, memory: 192Mi }
+
+postgres:
+  image: postgres:17-alpine
+  storage: 5Gi
+  storageClass: ""     # "" = the cluster default (local-path on k3s)
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+kafka:
+  image: apache/kafka:3.9.1
+  storage: 5Gi
+  storageClass: ""
+  heap: "-Xms512m -Xmx512m"
+  resources:
+    requests: { cpu: 200m, memory: 768Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+observability:
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    maxTraces: 20000   # in-memory store; bounded so it fits its memory limit
+    resources:
+      requests: { cpu: 50m, memory: 256Mi }
+      limits: { cpu: 500m, memory: 512Mi }
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    resources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 320Mi }   # above the collector's own memory_limiter (256 MiB)
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    retention: 2d
+    storage: 2Gi
+    storageClass: ""
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { cpu: 500m, memory: 512Mi }
+  grafana:
+    image: grafana/grafana:13.4.0
+    anonymousViewer: true
+    resources:   # ~240 MiB once running, more while it starts: at 256 MiB it thrashed and never came up
+      requests: { cpu: 50m, memory: 256Mi }
+      limits: { cpu: 500m, memory: 512Mi }

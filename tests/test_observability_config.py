@@ -11,8 +11,8 @@ from prometheus_client import REGISTRY
 import hub.metrics  # noqa: F401  (registers the metrics)
 
 ROOT = Path(__file__).parent.parent
-DASHBOARD = ROOT / "deploy/grafana/dashboards/event-hub.json"
-ALERTS = ROOT / "deploy/prometheus/alerts.yml"
+DASHBOARD = ROOT / "deploy/helm/event-hub/files/grafana/dashboards/event-hub.json"
+ALERTS = ROOT / "deploy/helm/event-hub/files/prometheus/alerts.yml"
 
 
 def exported_names() -> set[str]:

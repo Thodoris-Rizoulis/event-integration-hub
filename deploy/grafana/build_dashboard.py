@@ -1,15 +1,16 @@
-"""Builds deploy/grafana/dashboards/event-hub.json (dashboard as code).
+"""Builds deploy/helm/event-hub/files/grafana/dashboards/event-hub.json (dashboard as code).
 
     uv run python deploy/grafana/build_dashboard.py
 
 Edit the panels here, not in the Grafana UI (provisioned dashboards are read-only there). A test checks that the
-committed JSON matches this script and that every metric it queries exists.
+committed JSON matches this script and that every metric it queries exists. Compose and the Helm chart both load
+the generated file.
 """
 
 import json
 from pathlib import Path
 
-OUT = Path(__file__).parent / "dashboards" / "event-hub.json"
+OUT = Path(__file__).parents[1] / "helm" / "event-hub" / "files" / "grafana" / "dashboards" / "event-hub.json"
 DS = {"type": "prometheus", "uid": "prometheus"}
 
 _panels: list[dict] = []
@@ -130,6 +131,14 @@ def build() -> dict:
         timeseries("End to end: received -> applied", quantiles("hub_end_to_end_seconds", by="source"), "s",
                    exemplar=True),
     )
+    panels(
+        timeseries("Partitions per consumer instance", [
+            ('count by (instance) (hub_consumer_lag{topic="events.v1"})', "{{instance}}")], stack=True,
+            description="Scale the consumer and watch the group rebalance: each partition belongs to one instance"),
+        timeseries("Applied per consumer instance", [
+            ('sum by (instance) (rate(hub_consumer_events_total{outcome="applied"}[$__rate_interval]))',
+             "{{instance}}")], "ops", stack=True),
+    )
 
     row("Retries, DLQ and downstream")
     panels(
@@ -149,13 +158,13 @@ def build() -> dict:
                                       "{{poller}}")], "ops"),
         timeseries("Polls by outcome", [("sum by (poller, outcome) (rate(hub_poller_polls_total[$__rate_interval]))",
                                          "{{poller}} {{outcome}}")], "ops", stack=True),
-        timeseries("Seconds since last good poll", [("time() - hub_poller_last_success_timestamp_seconds",
+        timeseries("Seconds since last good poll", [("min by (poller) (time() - hub_poller_last_success_timestamp_seconds)",
                                                      "{{poller}}")], "s"),
     )
 
     row("Alerts, targets and trace pipeline")
     firing = stat("Firing alerts (Prometheus rules)", 'sum by (alertname) (ALERTS{alertstate="firing"})', "short",
-                  (1, 1), "Rules in deploy/prometheus/alerts.yml; empty = nothing firing")
+                  (1, 1), "Rules in deploy/helm/event-hub/files/prometheus/alerts.yml; empty = nothing firing")
     firing["targets"][0]["legendFormat"] = "{{alertname}}"
     firing["options"] |= {"textMode": "value_and_name", "graphMode": "none"}
     firing["fieldConfig"]["defaults"]["noValue"] = "none firing"

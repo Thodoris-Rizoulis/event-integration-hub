@@ -1,0 +1,58 @@
+{{- /* Mock ERP (downstream + order feed) and Gmail-shaped API: stand-ins for external systems. */}}
+{{- $root := . }}
+{{- $mocks := list
+  (dict "name" "erp-mock" "port" 8080 "cmd" (list "uvicorn" "hub.erp_mock:build" "--factory" "--host" "0.0.0.0" "--port" "8080")
+        "env" (dict "ERP_LATENCY_MS" .Values.mocks.erp.latencyMs "ERP_FAILURE_RATE" .Values.mocks.erp.failureRate
+                    "OTEL_EXPORTER_OTLP_ENDPOINT" "http://otel-collector:4318"))
+  (dict "name" "gmail-mock" "port" 8081 "cmd" (list "uvicorn" "hub.gmail_mock:app" "--host" "0.0.0.0" "--port" "8081")
+        "env" (dict "GMAIL_LATENCY_MS" .Values.mocks.gmail.latencyMs "GMAIL_FAILURE_RATE" .Values.mocks.gmail.failureRate))
+}}
+{{- range $m := $mocks }}
+{{- $ctx := dict "root" $root "component" $m.name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $m.name }}
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1   # in-memory state
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: {{- include "hub.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $ctx | nindent 8 }}
+    spec:
+      securityContext: {{- include "hub.podSecurity" $root | nindent 8 }}
+      containers:
+        - name: {{ $m.name }}
+          image: {{ include "hub.image" $root }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command: {{- toYaml $m.cmd | nindent 12 }}
+          env:
+            {{- range $k, $v := $m.env }}
+            - { name: {{ $k }}, value: {{ $v | quote }} }
+            {{- end }}
+          ports:
+            - { name: http, containerPort: {{ $m.port }} }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources: {{- toYaml $root.Values.mocks.resources | nindent 12 }}
+          securityContext: {{- include "hub.containerSecurity" $root | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $m.name }}
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  selector: {{- include "hub.selector" $ctx | nindent 4 }}
+  ports:
+    - { name: http, port: {{ $m.port }}, targetPort: http }
+{{- end }}

@@ -235,12 +235,50 @@ ignored. Objects without an id (e.g. `balance`) use the object type as subject. 
   downstream call shows in the event's trace. Background work (the relay's outbox poll, lag checks, empty polls,
   health checks, the ERP's `/orders` feed) runs under `suppress_instrumentation` or is excluded, so Jaeger holds
   event traces instead of a root trace every few hundred milliseconds.
-- **Dashboard as code:** `deploy/grafana/build_dashboard.py` generates `deploy/grafana/dashboards/event-hub.json`,
+- **Dashboard as code:** `deploy/grafana/build_dashboard.py` generates `deploy/helm/event-hub/files/grafana/dashboards/event-hub.json`,
   provisioned read-only. Tests check that the JSON matches the generator, panels don't overlap, and every metric a
   panel or alert queries is one the services export.
-- **Alerts** (`deploy/prometheus/alerts.yml`): HubServiceDown, OutboxLagging, ConsumerLagHigh, DeadLetters,
+- **Alerts** (`deploy/helm/event-hub/files/prometheus/alerts.yml`): HubServiceDown, OutboxLagging, ConsumerLagHigh, DeadLetters,
   IngestSheddingLoad, PollerStale, EndToEndLatencyHigh; unit-tested with `promtool test rules`. No Alertmanager
   (routing is out of scope locally): alerts show in Prometheus and Grafana.
+
+## Kubernetes (milestone 5)
+
+One Helm chart, `deploy/helm/event-hub`, installs the whole stack into one namespace, sized to share a
+2 vCPU / 8 GB VPS with other live sites.
+
+| Piece | How | Why |
+|---|---|---|
+| Kafka | StatefulSet, 1 KRaft node, 5 Gi PVC, 512 MB heap | Strimzi's operator alone costs ~0.5 GB; one broker is enough for a demo. Same image as compose. |
+| Postgres | StatefulSet, 1 instance, 5 Gi PVC | CloudNativePG is the production answer (failover, backups); a plain StatefulSet keeps the footprint small. |
+| Migrations | init container `python -m hub.db` in every app pod | The DDL is idempotent and serialized by an advisory lock, so no hook ordering is needed. |
+| ingest | Deployment (2), Service; readiness and liveness on `/healthz` | Stateless; `/healthz` checks the database. |
+| relay | Deployment (1, can scale) | `FOR UPDATE SKIP LOCKED` makes extra relays safe. |
+| consumer | Deployment + HPA on CPU, 1 to 3 pods | 3 partitions, so a 4th consumer would sit idle. Lag-based scaling needs KEDA or prometheus-adapter: not added. |
+| pollers | Deployment, 1 replica, `Recreate` | The CAS checkpoints make two pollers safe, but one is the intended shape. |
+| Mocks, Jaeger, collector, Prometheus, Grafana | Deployments | Prometheus finds pods through `kubernetes_sd` (namespace Role only) and keeps compose's job names, so dashboards and alerts are unchanged. |
+
+- **One source for the config files:** the collector config, alert rules (and their tests), Grafana provisioning
+  and the dashboard JSON live in the chart's `files/`. Compose mounts the same files; only Prometheus's scrape
+  config differs (static targets vs pod discovery).
+- **Fixed Service names** (`postgres`, `kafka`, `jaeger`, ...) so those files work in both places. The cost: one
+  release per namespace.
+- **Secrets:** the chart only references a Secret (`existingSecret`, default `event-hub`) holding the database
+  password and the webhook secrets. It is created with `kubectl create secret` from values outside git; nothing
+  secret is in `values.yaml`.
+- **No public exposure:** Traefik and ServiceLB are disabled on the k3s server, because the VPS's nginx already owns
+  80/443. Grafana, Jaeger and the ingest are reached with `kubectl port-forward` over an SSH tunnel. Publishing the
+  ingest for real Stripe webhooks would be one nginx location to a NodePort; not done.
+- **Probes and limits on everything**, with requests sized so the whole release asks for about 2.5 GB.
+- **Graceful shutdown:** pods get SIGTERM. The consumer drains its partition queues and commits offsets within
+  `consumer_shutdown_grace_s` (10 s), inside the 30 s termination grace period.
+- **Alerts across pod replacement:** a replaced pod's series lingers until Prometheus marks it stale (up to 5 min
+  if Prometheus restarted at the same time). Per-poller rules aggregate (`min by (poller)`) so an old pollers pod
+  can't fire PollerStale; found on the cluster after an upgrade that restarted both.
+- **Scale through Helm values,** not `kubectl scale`: Helm 4 applies server-side, and a field another manager
+  changed makes the next upgrade conflict.
+- **Rebalancing:** scaling the consumer Deployment moves partitions between pods. Prometheus labels every series
+  with its pod, and the dashboard has a "partitions per consumer pod" panel.
 
 ## Repo layout
 
@@ -269,9 +307,9 @@ src/hub/
   telemetry.py     OpenTelemetry setup + context propagation helpers
 tests/             pytest + pytest-asyncio (DB-backed; e2e against the running stack)
 docs/              design.md, milestones.md, img/ (screenshots)
-deploy/            otel-collector.yaml, prometheus/ (config, alerts, alert tests), grafana/ (provisioning,
-                   dashboard generator + JSON)
+deploy/            prometheus/prometheus.yml (compose scrape config), grafana/build_dashboard.py,
+                   k3s/ (cluster setup notes), helm/event-hub/ (chart; files/ holds the collector config,
+                   alerts + alert tests, Grafana provisioning and dashboard JSON shared with compose)
 Dockerfile, docker-compose.yml, .env.example
-deploy/helm/       (milestone 5)
 loadtest/          (milestone 6)
 ```

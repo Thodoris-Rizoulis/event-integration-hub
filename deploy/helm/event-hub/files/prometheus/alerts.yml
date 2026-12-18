@@ -38,7 +38,8 @@ groups:
           summary: "Ingest answers 503 (outbox backpressure)"
 
       - alert: PollerStale
-        expr: time() - hub_poller_last_success_timestamp_seconds > 120
+        # min by poller: a series left behind by a replaced pod (until it goes stale) must not count as a stale poller
+        expr: min by (poller) (time() - hub_poller_last_success_timestamp_seconds) > 120
         for: 1m
         labels: { severity: warning }
         annotations:

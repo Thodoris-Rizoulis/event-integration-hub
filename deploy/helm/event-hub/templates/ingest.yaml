@@ -1,0 +1,57 @@
+{{- $ctx := dict "root" . "component" "ingest" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.ingest.replicas }}
+  selector:
+    matchLabels: {{- include "hub.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hub.labels" $ctx | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        checksum/env: {{ toJson .Values.hub.env | sha256sum | trunc 16 }}
+    spec:
+      securityContext: {{- include "hub.podSecurity" . | nindent 8 }}
+      initContainers: {{- include "hub.migrateInit" . | nindent 8 }}
+      containers:
+        - name: ingest
+          image: {{ include "hub.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["uvicorn", "hub.ingest:build", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+          env: {{- include "hub.env" . | nindent 12 }}
+          ports:
+            - { name: http, containerPort: 8000 }
+          readinessProbe:          # checks the database: no traffic to a pod that can't write the outbox
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:           # process only: a database outage must not restart every ingest pod
+            tcpSocket: { port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources: {{- toYaml .Values.ingest.resources | nindent 12 }}
+          securityContext: {{- include "hub.containerSecurity" . | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  selector: {{- include "hub.selector" $ctx | nindent 4 }}
+  ports:
+    - { name: http, port: 8000, targetPort: http }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ingest
+  labels: {{- include "hub.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {{- include "hub.selector" $ctx | nindent 6 }}
