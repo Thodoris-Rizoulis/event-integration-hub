@@ -104,3 +104,9 @@ observability:
     resources:   # ~240 MiB once running, more while it starts: at 256 MiB it thrashed and never came up
       requests: { cpu: 50m, memory: 256Mi }
       limits: { cpu: 500m, memory: 512Mi }
+
+# Chaos testing (chaos/hubctl.py). With a shared process namespace the pause container is PID 1, so the runner can
+# SIGKILL the app process (python / java) from inside the pod: a real crash with no graceful shutdown. Without
+# it the app is PID 1, and the kernel ignores a SIGKILL sent from inside its own namespace. Off by default.
+chaos:
+  shareProcessNamespace: false

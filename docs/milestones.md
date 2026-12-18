@@ -71,7 +71,7 @@ Done 2026-12-18: chart verified on a local k3s, then installed on the VPS (k3s v
 Chosen: plain StatefulSets for Kafka and Postgres (Strimzi / CloudNativePG cost too much memory on a shared 8 GB
 VPS), a light Prometheus + Grafana instead of kube-prometheus-stack.
 
-## M6: Chaos and load (~3-4 days)
+## M6: Chaos and load (~3-4 days) ✅ done 2026-12-18
 
 - k6 (or Locust) load test: measured events/s and p95 end-to-end latency (webhook received → applied).
 - Chaos scripts: kill a consumer mid-batch, replay duplicates, slow downstream, restart Kafka; each ends with a
@@ -79,3 +79,8 @@ VPS), a light Prometheus + Grafana instead of kube-prometheus-stack.
 - README: architecture diagram, Grafana/trace screenshots, chaos section, load-test numbers.
 
 **Done when** the README has real numbers and screenshots. Only then does the CV bullet get written.
+
+Done 2026-12-18 on the VPS cluster: k6 load (sustained 75 events/s with end-to-end p95 0.54 s; ceiling ~80/s on
+2 vCPU with 3 partitions) and five chaos scenarios with real `kill -9`s (consumer, relay, Kafka), duplicate
+deliveries plus a Kafka replay, and a slow, failing ERP: all pass the zero-loss / zero-double check. Numbers,
+screenshots and the architecture diagram are in the README.

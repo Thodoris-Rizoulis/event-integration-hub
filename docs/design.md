@@ -283,6 +283,52 @@ One Helm chart, `deploy/helm/event-hub`, installs the whole stack into one names
 - **Rebalancing:** scaling the consumer Deployment moves partitions between pods. Prometheus labels every series
   with its pod, and the dashboard has a "partitions per consumer pod" panel.
 
+## Chaos and load (milestone 6)
+
+Both run against the stack on k3s, with traffic from k6 running as a Job inside the cluster
+(`loadtest/webhooks.js`): signed Stripe-style webhooks at a constant arrival rate. A request answered 503
+(backpressure) or failing at the network level is retried after `Retry-After`, the way Stripe retries, so every
+event is eventually acknowledged unless the hub stays down. k6 counts the unique events it saw acknowledged.
+
+**Runs are isolated by id.** Each run uses its own event ids (`evt_<run>_n`) and customers (`cus_<run>_n`), so the
+checks count that run only, on a stack that already holds other data.
+
+**The check** (`python -m hub.chaos verify`, run inside the cluster after the pipeline drains):
+
+| Invariant | How it is measured |
+|---|---|
+| Nothing lost at ingest | outbox rows of the run == events k6 saw acknowledged |
+| Nothing stuck | no outbox row of the run left unpublished |
+| Nothing lost downstream | one `processed_events` row for every event of the run |
+| Nothing processed twice | `sum(entity_state.applied_events)` over the run's customers == events (the projection increments once per applied event, so a double application shows up as a higher sum) |
+| No double side effect | the ERP mock applied no idempotency key more than once |
+
+The duplicates that were thrown at the system are counted from Prometheus (`hub_webhooks_total{outcome="duplicate"}`,
+`hub_consumer_events_total{outcome="duplicate"}`), so a pass also shows that the dedup paths were exercised.
+
+**Scenarios** (`chaos/hubctl.py scenario all`), each under load:
+
+| Scenario | Fault |
+|---|---|
+| consumer-kill | SIGKILL the consumer process in every consumer pod, twice, mid-batch: records processed but not yet committed are redelivered |
+| relay-kill | SIGKILL the relay process twice while it publishes: rows published but not yet marked would be published again |
+| duplicates | 30% of webhooks delivered again (half concurrently), then every Kafka record of the run re-produced to the topic |
+| slow-erp | ERP at 300 ms and 20% 503s for 45 s: in-place retries, retry topic, and any dead letters replayed afterwards |
+| kafka-restart | SIGKILL the broker's JVM: the relay keeps rows in the outbox until Kafka is back, the consumer reconnects |
+
+Faults are a real `kill -9` of the app process (python, or java for Kafka) inside the pod, because the graceful
+path is the easy one. `kubectl delete pod --force` is not enough: the kubelet still sends SIGTERM and waits a
+second or two, and the consumer uses that time to commit cleanly (a first run that way showed 1 redelivery instead
+of hundreds). A process that is PID 1 cannot be SIGKILLed from inside its own container, so the chart has
+`chaos.shareProcessNamespace` (off by default; on for the test runs): the pause container becomes PID 1 and the
+app can be killed; the container then restarts in place. A dead letter in `slow-erp` is not a loss: it is the designed outcome for an event that ran out
+of retries, and replaying it (`python -m hub.dlq replay --all`) is the recovery; the run passes only after that.
+
+**Load** (`chaos/hubctl.py load --rates ...`): one k6 run per rate, each followed by the same check. Measured per
+rate: events/s acknowledged and applied, ingest ack latency (k6), end-to-end p95 from webhook received to
+applied (`hub_end_to_end_seconds`), the highest consumer lag, how long the backlog took to drain, and (on the
+shared VPS) the response time of a neighbour site while the load runs.
+
 ## Repo layout
 
 ```
@@ -306,6 +352,7 @@ src/hub/
   erp.py           ERP client (idempotency key, error classification)
   erp_mock.py      mock ERP service with fault injection
   dlq.py           CLI: list / replay dead letters
+  chaos.py         CLI: verify one load run (zero loss / zero double), re-produce Kafka records (replay)
   kafka.py         producer/consumer/topic helpers
   telemetry.py     OpenTelemetry setup + context propagation helpers
 tests/             pytest + pytest-asyncio (DB-backed; e2e against the running stack)
@@ -314,5 +361,6 @@ deploy/            prometheus/prometheus.yml (compose scrape config), grafana/bu
                    k3s/ (cluster setup notes), helm/event-hub/ (chart; files/ holds the collector config,
                    alerts + alert tests, Grafana provisioning and dashboard JSON shared with compose)
 Dockerfile, docker-compose.yml, .env.example
-loadtest/          (milestone 6)
+loadtest/          webhooks.js: k6 load (signed webhooks, constant rate, retries on 503, duplicates)
+chaos/             hubctl.py: chaos scenarios and load runs against k8s (stdlib + kubectl); results/ raw JSON lines
 ```

@@ -33,6 +33,7 @@ spec:
         checksum/env: {{ toJson $root.Values.hub.env | sha256sum | trunc 16 }}
     spec:
       terminationGracePeriodSeconds: 30
+      shareProcessNamespace: {{ $root.Values.chaos.shareProcessNamespace }}
       securityContext: {{- include "hub.podSecurity" $root | nindent 8 }}
       initContainers: {{- include "hub.migrateInit" $root | nindent 8 }}
       containers:

@@ -16,6 +16,7 @@ spec:
         prometheus.io/port: "8000"
         checksum/env: {{ toJson .Values.hub.env | sha256sum | trunc 16 }}
     spec:
+      shareProcessNamespace: {{ .Values.chaos.shareProcessNamespace }}
       securityContext: {{- include "hub.podSecurity" . | nindent 8 }}
       initContainers: {{- include "hub.migrateInit" . | nindent 8 }}
       containers:

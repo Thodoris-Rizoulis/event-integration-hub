@@ -2,16 +2,43 @@
 
 Event-driven integration hub: webhooks and pollers → normalized events → idempotent consumers, built to lose
 nothing and process nothing twice. Python 3.12 + asyncio, PostgreSQL transactional outbox, Kafka, OpenTelemetry,
-Prometheus and Grafana, deployed with Helm on k3s. The last milestone adds chaos and load tests.
+Prometheus and Grafana, deployed with Helm on k3s, with chaos and load tests.
 
-**Status:** milestone 5 of 6 done (2026-12-18): the Helm chart runs on k3s on a shared VPS. Done so
-far: signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
+**Status:** all 6 milestones done (2026-12-18). Signed webhooks (Stripe-compatible) and pollers (a Gmail-shaped
 mock, ERP orders) → outbox → Kafka → idempotent consumer that syncs a downstream ERP, with retries, a retry topic,
 a DLQ and replay, backpressure end to end, traces through an OTel Collector, Prometheus metrics with exemplars,
-a provisioned Grafana dashboard and tested alert rules, and one Helm chart for the whole stack.
-See [docs/design.md](docs/design.md) and [docs/milestones.md](docs/milestones.md).
+a provisioned Grafana dashboard and tested alert rules, one Helm chart for the whole stack running on k3s on a
+shared VPS, and chaos and load tests run there: [Chaos](#chaos-zero-loss-zero-double-processing) and
+[Load test](#load-test). See [docs/design.md](docs/design.md) and [docs/milestones.md](docs/milestones.md).
 
 ## How it works
+
+```mermaid
+flowchart LR
+    stripe["Stripe / Stripe CLI<br/>signed webhooks"] -->|POST /webhooks| ingest
+    gmail["Gmail API (mock)"] -.->|polled| pollers
+    erpo["ERP orders"] -.->|polled| pollers
+    subgraph k3s["k3s (namespace event-hub)"]
+        ingest["ingest<br/>FastAPI, async"]
+        pollers["pollers<br/>asyncio"]
+        pg[("Postgres<br/>inbound_webhooks · outbox<br/>processed_events · entity_state")]
+        relay["relay<br/>outbox → Kafka"]
+        kafka[["Kafka<br/>events.v1 · .retry · .dlq"]]
+        consumer["consumer<br/>idempotent, per-partition workers"]
+        obs["OTel Collector → Jaeger<br/>Prometheus → Grafana"]
+    end
+    erp["ERP API (mock)<br/>Idempotency-Key"]
+    ingest -->|one tx: raw + outbox row| pg
+    pollers -->|one tx: page + cursor| pg
+    pg -->|SKIP LOCKED batches| relay
+    relay -->|acks=all, then mark published| kafka
+    kafka -->|manual offset commit| consumer
+    consumer -->|one tx: dedup row + projection| pg
+    consumer -->|PUT, same event id| erp
+    ingest & relay & consumer & pollers -.->|traces, metrics| obs
+```
+
+In detail:
 
 ```
 POST /webhooks/{source} ─▶ ingest (FastAPI): verify HMAC signature;      pollers (asyncio tasks): Gmail history,
@@ -252,6 +279,64 @@ secret is generated on the server with `openssl rand`. Steps: [deploy/k3s/README
 One thing the VPS turned up: a pod that sets only a CPU limit gets a request of the same size, and a 1-core request
 did not fit next to the stack's 1.1 cores of requests on a 2-core node. Ad-hoc pods (tests, load) set small requests.
 
+## Chaos: zero loss, zero double processing
+
+Run on the VPS cluster (2 vCPU), each scenario under 30 signed webhooks/s from k6 for 75 s:
+`python3 chaos/hubctl.py scenario all`. Faults are real `kill -9`s of the app process inside the pod, not graceful
+shutdowns ([why and how](docs/design.md#chaos-and-load-milestone-6)). After each run the pipeline drains and
+`python -m hub.chaos verify` checks the run against the database and the ERP: every webhook the hub acknowledged
+is in the outbox, published, processed exactly once (one dedup row each), counted once by the projection, and no
+ERP idempotency key was applied twice.
+
+| Scenario | What happened | Events | Processed / applied | Result |
+|---|---|---|---|---|
+| consumer-kill | `kill -9` of the consumer in every consumer pod, twice, mid-batch. Kafka redelivered 704 records that had already been applied but not committed; all 704 were dropped as duplicates | 2,250 | 2,250 / 2,250 | pass |
+| relay-kill | `kill -9` of the relay, twice, while publishing. The relay restarted and carried on from the outbox (no batch was caught between publish and mark this run, so nothing was re-published) | 2,251 | 2,251 / 2,251 | pass |
+| duplicates | 996 extra deliveries of already-sent webhooks (half of them concurrent pairs), answered as duplicates; then all 2,250 Kafka records of the run re-produced to the topic: 2,250 duplicates dropped by the consumer | 2,250 | 2,250 / 2,250 | pass |
+| slow-erp | ERP at 300 ms and 20% 503s for 45 s: 79 in-place retries, nothing reached the retry topic or the DLQ; end-to-end p95 (Prometheus) rose to ~48 s while the backlog built and drained | 2,250 | 2,250 / 2,250 | pass |
+| kafka-restart | `kill -9` of the broker's JVM. While Kafka was away the outbox aged, the ingest shed 305 requests with `503 Retry-After`, k6 retried them (358 retries) and they were accepted later; the relay published everything once Kafka was back | 2,101 | 2,101 / 2,101 | pass |
+
+Every run was fully drained ~8 s after k6 finished. The ERP applied every idempotency
+key at most once in all five. Raw results: [chaos/results/2026-12-18.jsonl](chaos/results/2026-12-18.jsonl).
+
+![Chaos runs in Grafana: records by outcome, lag, retries, webhooks by outcome](docs/img/chaos-runs.png)
+
+The first pass used `kubectl delete pod --force` and showed 1 redelivery in consumer-kill instead of hundreds: the
+kubelet still sends SIGTERM first, and the consumer used that second to commit. That is why the faults now kill the
+process.
+
+## Load test
+
+k6 ([loadtest/webhooks.js](loadtest/webhooks.js)) as a Job in the same cluster, constant arrival rate, signed
+Stripe-style `customer.updated` webhooks over 2,000 customers: `python3 chaos/hubctl.py load --rates 25,50,100,150`.
+Everything runs on one 2 vCPU / 8 GB VPS that also serves four live sites. Throughput and end-to-end latency
+(webhook stored by the ingest → applied by the consumer, so it includes the outbox, the relay, Kafka and the ERP
+call) are computed from
+the database for each run; ack latency is what k6 saw.
+
+| Offered | Duration | Processed | Ingest ack p50 / p95 | End-to-end p50 / p95 | Max consumer lag | Node CPU | Zero loss / double |
+|---|---|---|---|---|---|---|---|
+| 25/s | 120 s | **25.0/s** | 6 / 18 ms | 0.15 / 0.22 s | 9 | ~40% | yes (3,001) |
+| 50/s | 120 s | **50.0/s** | 6 / 23 ms | 0.18 / 0.25 s | 14 | ~55% | yes (6,001) |
+| 75/s | 180 s | **74.9/s** | 6 / 30 ms | 0.23 / 0.54 s | 50 | ~66% | yes (13,501) |
+| 100/s | 120 s | 79.8/s | 8 / 71 ms | 18.4 / 29.2 s | 2,382 | ~77% | yes (12,001) |
+| 150/s | 120 s | 81.1/s | 11 / 135 ms | 61.3 / 96.4 s | 8,790 | ~85% | yes (18,000) |
+
+- **Sustained: 75 events/s** with end-to-end p95 0.54 s and the lag flat. The ceiling is ~80 events/s: above
+  it, the ingest keeps accepting (ack p95 135 ms at 150/s, nothing shed, because the outbox drains fast and the
+  backlog sits in Kafka) and the consumer works through the backlog at ~80/s; at 150/s it was clear ~100 s after
+  the load stopped. Nothing was lost or applied twice at any rate.
+- **What limits it:** each partition is processed in order, one record at a time (a DB transaction plus the ERP
+  call, 20 ms in the mock), and the topic has 3 partitions, so 3 consumer pods (the HPA maximum) are the most that
+  help; the node is also at ~85% CPU there. More partitions and a bigger node would raise it; that was not measured.
+- **The neighbours did not notice:** a portfolio site on the same VPS answered in p50 / p95 242 / 346 ms idle
+  and 239 / 297 ms during the 150/s run.
+
+![Load test in Grafana: webhooks by outcome, records by outcome, lag per partition, end-to-end latency](docs/img/load-test.png)
+
+(The end-to-end panel tops out at 60 s because that is the histogram's largest bucket; the table uses the
+database.)
+
 ## Tests
 
 pytest + pytest-asyncio, against a real Postgres (a separate `hub_test` database) and, for e2e, the running stack.
@@ -304,7 +389,10 @@ uv run pytest
 ```
 src/hub/   config, db + schema.sql, events (envelope + normalizers), signing, outbox, ingest, relay,
            consumer (partition workers, retries, retry topic, DLQ), backpressure, pollers, errors,
-           erp (client), erp_mock, gmail_mock, dlq (CLI), send (CLI), lag (CLI), kafka, telemetry, metrics
+           erp (client), erp_mock, gmail_mock, dlq (CLI), send (CLI), lag (CLI), chaos (verify + Kafka replay),
+           kafka, telemetry, metrics
+chaos/     hubctl.py (chaos scenarios + load runs on k8s, stdlib only), results/ (raw JSON lines)
+loadtest/  webhooks.js (k6: signed webhooks at a constant rate, retries on 503, duplicate deliveries)
 deploy/    helm/event-hub/ (chart; files/ = collector config, alerts + tests, Grafana provisioning + dashboard,
            shared with compose), k3s/ (VPS setup), prometheus/prometheus.yml (compose scrape config),
            grafana/build_dashboard.py

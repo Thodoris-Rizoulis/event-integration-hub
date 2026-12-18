@@ -67,11 +67,15 @@ Helm does not have to be installed on the VPS: `docker run --rm --network host -
 ## 4. Look at it from the laptop
 
 ```bash
-ssh -L 3000:localhost:3000 -L 16686:localhost:16686 vps \
-  'export KUBECONFIG=~/.kube/config; kubectl -n event-hub port-forward svc/grafana 3000:3000 & \
-   kubectl -n event-hub port-forward svc/jaeger 16686:16686'
-# Grafana: http://localhost:3000 (admin / the grafana-admin-password from the secret), Jaeger: http://localhost:16686
+ssh -t -L 13000:127.0.0.1:13000 -L 16686:127.0.0.1:16686 vps \
+  'export KUBECONFIG=~/.kube/config; kubectl -n event-hub port-forward --address 127.0.0.1 svc/grafana 13000:3000 & \
+   kubectl -n event-hub port-forward --address 127.0.0.1 svc/jaeger 16686:16686'
+# Grafana: http://localhost:13000 (anonymous viewer; admin password in the secret), Jaeger: http://localhost:16686
 ```
+
+Two things learned the hard way on a shared box: pick ports nothing else uses (3000 belongs to one of the sites
+here, and a port-forward that fails on 127.0.0.1 still binds `[::1]`), and use `ssh -t` so the port-forwards die
+with the session; without a terminal they outlive it.
 
 Scale the consumers through Helm, never `kubectl scale` (Helm 4 applies server-side and the next upgrade would
 conflict over `spec.replicas`):
