@@ -18,6 +18,7 @@ import asyncio
 import logging
 import random
 import signal
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -25,13 +26,15 @@ from typing import Any
 import asyncpg
 import httpx
 from opentelemetry import trace
+from opentelemetry.context import Context
 
+from hub import metrics
 from hub.backpressure import Limits, OutboxMonitor
 from hub.config import Settings, get_settings
 from hub.db import create_pool
 from hub.events import Event, erp_order_event, gmail_message_event
 from hub.outbox import insert_event
-from hub.telemetry import current_trace_headers, setup_telemetry, shutdown_telemetry
+from hub.telemetry import current_trace_headers, quiet, setup_telemetry, shutdown_telemetry
 
 log = logging.getLogger(__name__)
 tracer = trace.get_tracer("hub.pollers")
@@ -66,13 +69,22 @@ async def _save_checkpoint(conn: asyncpg.Connection, name: str, old: Cursor | No
 
 async def commit_page(pool: asyncpg.Pool, name: str, old: Cursor | None, new: Cursor,
                       items: list[tuple[Event, dict[str, Any]]]) -> int:
-    """Write the page's events to the outbox and advance the cursor, atomically. Returns how many were new."""
-    trace_headers = current_trace_headers()
-    async with pool.acquire() as conn, conn.transaction():
-        new_events = 0
-        for event, raw in items:
-            new_events += await insert_event(conn, event, {"x-poller": name}, raw, trace_headers)
-        await _save_checkpoint(conn, name, old, new)
+    """Write the page's events to the outbox and advance the cursor, atomically. Returns how many were new.
+
+    A page with events starts a trace (`<poller> page`) that the relay and the consumer continue."""
+    if not items:
+        async with pool.acquire() as conn, conn.transaction():
+            await _save_checkpoint(conn, name, old, new)
+        return 0
+    with tracer.start_as_current_span(f"{name} page", context=Context()) as span:
+        span.set_attribute("poller.items", len(items))
+        trace_headers = current_trace_headers()
+        async with pool.acquire() as conn, conn.transaction():
+            new_events = 0
+            for event, raw in items:
+                new_events += await insert_event(conn, event, {"x-poller": name}, raw, trace_headers)
+            await _save_checkpoint(conn, name, old, new)
+        span.set_attribute("poller.new_events", new_events)
     return new_events
 
 
@@ -123,35 +135,34 @@ class GmailPoller(Poller):
         return profile
 
     async def poll_once(self) -> int:
-        with tracer.start_as_current_span(f"{self.name} poll"):
-            cursor = await load_checkpoint(self.pool, self.name)
-            if self.mailbox is None:
-                await self._profile()
-            if cursor is None:
-                return await self._full_sync(None)
-            total, page_token = 0, None
-            while True:
-                params: dict[str, Any] = {"startHistoryId": cursor["history_id"], "maxResults": self.page_size,
-                                          "historyTypes": "messageAdded"}
-                if page_token:
-                    params["pageToken"] = page_token
-                resp = await self.http.get(self._url("history"), params=params)
-                if resp.status_code == 404:  # history no longer available for that id: resync
-                    log.warning("%s: history %s expired, full resync", self.name, cursor["history_id"])
-                    return total + await self._full_sync(cursor)
-                resp.raise_for_status()
-                body = resp.json()
-                records = body.get("history", [])
-                ids = list(dict.fromkeys(m["message"]["id"] for h in records for m in h.get("messagesAdded", [])))
-                page_token = body.get("nextPageToken")
-                # Mid-way through the pages the cursor is the last record read; at the end, the mailbox's historyId.
-                new_cursor = {"history_id": records[-1]["id"] if page_token else body["historyId"]}
-                if not ids and new_cursor == cursor:
-                    return total
-                total += await commit_page(self.pool, self.name, cursor, new_cursor, await self._fetch(ids))
-                cursor = new_cursor
-                if not page_token or not await self._may_continue():
-                    return total
+        cursor = await load_checkpoint(self.pool, self.name)
+        if self.mailbox is None:
+            await self._profile()
+        if cursor is None:
+            return await self._full_sync(None)
+        total, page_token = 0, None
+        while True:
+            params: dict[str, Any] = {"startHistoryId": cursor["history_id"], "maxResults": self.page_size,
+                                      "historyTypes": "messageAdded"}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = await self.http.get(self._url("history"), params=params)
+            if resp.status_code == 404:  # history no longer available for that id: resync
+                log.warning("%s: history %s expired, full resync", self.name, cursor["history_id"])
+                return total + await self._full_sync(cursor)
+            resp.raise_for_status()
+            body = resp.json()
+            records = body.get("history", [])
+            ids = list(dict.fromkeys(m["message"]["id"] for h in records for m in h.get("messagesAdded", [])))
+            page_token = body.get("nextPageToken")
+            # Mid-way through the pages the cursor is the last record read; at the end, the mailbox's historyId.
+            new_cursor = {"history_id": records[-1]["id"] if page_token else body["historyId"]}
+            if not ids and new_cursor == cursor:
+                return total
+            total += await commit_page(self.pool, self.name, cursor, new_cursor, await self._fetch(ids))
+            cursor = new_cursor
+            if not page_token or not await self._may_continue():
+                return total
 
     async def _full_sync(self, old: Cursor | None) -> int:
         # historyId first: anything that arrives while we list is picked up by the next incremental poll.
@@ -204,26 +215,25 @@ class ErpOrderPoller(Poller):
         self.interval_s = interval_s
 
     async def poll_once(self) -> int:
-        with tracer.start_as_current_span(f"{self.name} poll"):
-            cursor = await load_checkpoint(self.pool, self.name)
-            total = 0
-            while True:
-                params: dict[str, Any] = {"limit": self.page_size}
-                if cursor is not None:
-                    params |= {"updated_after": cursor["updated_after"], "after_id": cursor["after_id"]}
-                resp = await self.http.get("/orders", params=params)
-                resp.raise_for_status()
-                body = resp.json()
-                orders = body.get("orders", [])
-                if not orders:
-                    return total
-                last = orders[-1]
-                new_cursor = {"updated_after": last["updated_at"], "after_id": last["id"]}
-                total += await commit_page(self.pool, self.name, cursor, new_cursor,
-                                           [(erp_order_event(o), o) for o in orders])
-                cursor = new_cursor
-                if not body.get("has_more") or not await self._may_continue():
-                    return total
+        cursor = await load_checkpoint(self.pool, self.name)
+        total = 0
+        while True:
+            params: dict[str, Any] = {"limit": self.page_size}
+            if cursor is not None:
+                params |= {"updated_after": cursor["updated_after"], "after_id": cursor["after_id"]}
+            resp = await self.http.get("/orders", params=params)
+            resp.raise_for_status()
+            body = resp.json()
+            orders = body.get("orders", [])
+            if not orders:
+                return total
+            last = orders[-1]
+            new_cursor = {"updated_after": last["updated_at"], "after_id": last["id"]}
+            total += await commit_page(self.pool, self.name, cursor, new_cursor,
+                                       [(erp_order_event(o), o) for o in orders])
+            cursor = new_cursor
+            if not body.get("has_more") or not await self._may_continue():
+                return total
 
 
 async def run_poller(poller: Poller, stop: asyncio.Event,
@@ -237,21 +247,30 @@ async def run_poller(poller: Poller, stop: asyncio.Event,
     sleep = sleep or default_sleep
     failures = 0
     while not stop.is_set():
-        if not await poller._may_continue():
+        with quiet():
+            may_continue = await poller._may_continue()
+        if not may_continue:
+            metrics.POLLS.labels(poller.name, "skipped_backpressure").inc()
             await sleep(poller.interval_s)
             continue
         try:
-            new = await poller.poll_once()
+            with quiet():  # a poll that finds nothing leaves no trace; a page with events starts one
+                new = await poller.poll_once()
         except CheckpointConflict as exc:
+            metrics.POLLS.labels(poller.name, "conflict").inc()
             log.warning("%s: %s; re-reading the cursor", poller.name, exc)
             continue
         except Exception as exc:
+            metrics.POLLS.labels(poller.name, "error").inc()
             failures += 1
             delay = min(max_backoff, poller.interval_s * 2**failures) * random.uniform(0.5, 1.0)
             log.warning("%s: poll failed (%d in a row): %r; retry in %.1fs", poller.name, failures, exc, delay)
             await sleep(delay)
             continue
         failures = 0
+        metrics.POLLS.labels(poller.name, "ok").inc()
+        metrics.POLLED_EVENTS.labels(poller.name).inc(new)
+        metrics.POLLER_LAST_SUCCESS.labels(poller.name).set(time.time())
         if new:
             log.info("%s: %d new events", poller.name, new)
         await sleep(poller.interval_s)
@@ -289,6 +308,7 @@ async def main(settings: Settings | None = None) -> None:
         if not pollers:
             log.warning("no poller configured (set HUB_GMAIL_URL and/or HUB_ERP_URL)")
             return
+        metrics.serve(settings.metrics_port)
         log.info("pollers started: %s", [p.name for p in pollers])
         async with asyncio.TaskGroup() as tg:  # one task per poller; a crash in one cancels the others
             for poller in pollers:

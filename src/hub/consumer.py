@@ -20,6 +20,7 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener, ConsumerRecord, TopicPartition
@@ -27,6 +28,7 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
+from hub import metrics
 from hub.config import Settings, get_settings
 from hub.db import create_pool
 from hub.erp import ErpClient
@@ -194,25 +196,36 @@ class MessageHandler:
                 await self.sleep(wait)
 
         parent = context_from_headers(headers)
+        started = time.perf_counter()
         with tracer.start_as_current_span(f"{record.topic} process", context=parent, kind=SpanKind.CONSUMER) as span:
-            span.set_attribute("messaging.system", "kafka")
-            span.set_attribute("messaging.kafka.partition", record.partition)
-            span.set_attribute("messaging.kafka.offset", record.offset)
-            span.set_attribute("retry.attempt", attempt)
-            try:
-                event = decode(record)
-                span.set_attribute("event.id", str(event.event_id))
-                applied = await self._process_in_place(event)
-            except INFRA_ERRORS:
-                raise
-            except (PoisonMessage, PermanentError) as exc:
-                return await self._route(record, headers, attempt, exc, self.dlq_topic, span)
-            except Exception as exc:
-                target = self.dlq_topic if attempt >= self.policy.max_redeliveries else self.retry_topic
-                return await self._route(record, headers, attempt, exc, target, span)
-            span.set_attribute("event.duplicate", not applied)
-            log.info("%s %s %s", "applied" if applied else "duplicate", event.event_id, event.type)
-            return "applied" if applied else "duplicate"
+            outcome = await self._handle(record, headers, attempt, span)
+            metrics.CONSUMED.labels(record.topic, outcome).inc()
+            metrics.PROCESS_SECONDS.labels(record.topic).observe(time.perf_counter() - started,
+                                                                 exemplar=metrics.exemplar())
+            return outcome
+
+    async def _handle(self, record: ConsumerRecord, headers: dict[str, str], attempt: int, span: trace.Span) -> str:
+        span.set_attribute("messaging.system", "kafka")
+        span.set_attribute("messaging.kafka.partition", record.partition)
+        span.set_attribute("messaging.kafka.offset", record.offset)
+        span.set_attribute("retry.attempt", attempt)
+        try:
+            event = decode(record)
+            span.set_attribute("event.id", str(event.event_id))
+            applied = await self._process_in_place(event)
+        except INFRA_ERRORS:
+            raise
+        except (PoisonMessage, PermanentError) as exc:
+            return await self._route(record, headers, attempt, exc, self.dlq_topic, span)
+        except Exception as exc:
+            target = self.dlq_topic if attempt >= self.policy.max_redeliveries else self.retry_topic
+            return await self._route(record, headers, attempt, exc, target, span)
+        span.set_attribute("event.duplicate", not applied)
+        log.info("%s %s %s", "applied" if applied else "duplicate", event.event_id, event.type)
+        if applied:  # webhook received / item polled -> applied, the latency that matters to users
+            metrics.END_TO_END.labels(event.source).observe(
+                (datetime.now(UTC) - event.received_at).total_seconds(), exemplar=metrics.exemplar())
+        return "applied" if applied else "duplicate"
 
     async def _process_in_place(self, event: Event) -> bool:
         attempts = max(1, self.policy.in_place_attempts)
@@ -225,6 +238,7 @@ class MessageHandler:
                 if n == attempts:
                     raise
                 delay = self.policy.in_place_delay(n)
+                metrics.IN_PLACE_RETRIES.inc()
                 log.warning("event %s failed (%s), in-place retry %d in %.2fs", event.event_id, exc, n, delay)
                 await self.sleep(delay)
         raise AssertionError("unreachable")
@@ -253,6 +267,8 @@ class MessageHandler:
             raise ConnectionError(f"could not forward to {target}: {fwd_exc!r}") from fwd_exc
 
         outcome = "dlq" if target == self.dlq_topic else "retry"
+        if outcome == "dlq":
+            metrics.DLQ.labels(type(exc).__name__).inc()
         span.set_attribute("event.outcome", outcome)
         span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}"))
         log.warning("%s -> %s (attempt %s): %s: %s", record.offset, target, out[H_ATTEMPT], type(exc).__name__, exc)
@@ -317,6 +333,7 @@ class PartitionedConsumer(ConsumerRebalanceListener):
                         part.queue.put_nowait(record)  # cannot overflow: see the bound in the docstring
                     self.max_queued = max(self.max_queued, part.queue.qsize())
                 self._flow_control()
+                self._update_gauges()
                 self._raise_if_worker_crashed()
         finally:
             await self.close(shutdown_grace_s)
@@ -335,11 +352,29 @@ class PartitionedConsumer(ConsumerRebalanceListener):
             if not part.paused and size >= self.high:
                 self.consumer.pause(part.tp)
                 part.paused = True
+                metrics.PAUSES.labels(part.tp.topic).inc()
                 log.info("paused %s-%d: %d records queued (downstream slow)", part.tp.topic, part.tp.partition, size)
             elif part.paused and size <= self.low:
                 self.consumer.resume(part.tp)
                 part.paused = False
                 log.info("resumed %s-%d: %d records queued", part.tp.topic, part.tp.partition, size)
+
+    def _update_gauges(self) -> None:
+        for part in self.partitions.values():
+            labels = (part.tp.topic, str(part.tp.partition))
+            metrics.QUEUE_DEPTH.labels(*labels).set(part.queue.qsize())
+            metrics.PAUSED.labels(*labels).set(1 if part.paused else 0)
+            highwater = getattr(self.consumer, "highwater", lambda tp: None)(part.tp)
+            if highwater is not None and part.done_offset is not None:
+                metrics.CONSUMER_LAG.labels(*labels).set(max(0, highwater - part.done_offset))
+
+    @staticmethod
+    def _forget_gauges(tp: TopicPartition) -> None:
+        for gauge in (metrics.QUEUE_DEPTH, metrics.PAUSED, metrics.CONSUMER_LAG):
+            try:
+                gauge.remove(tp.topic, str(tp.partition))
+            except KeyError:
+                pass
 
     def _raise_if_worker_crashed(self) -> None:
         for part in self.partitions.values():
@@ -360,6 +395,7 @@ class PartitionedConsumer(ConsumerRebalanceListener):
             except Exception:
                 # Infrastructure is down: don't skip. Drop what is queued, seek back to this record, back off.
                 part.failures += 1
+                metrics.INFRA_ERRORS.labels(part.tp.topic).inc()
                 delay = min(30.0, 0.5 * 2**part.failures) * random.uniform(0.5, 1.0)
                 log.exception("infrastructure error at %s offset %d, retry in %.1fs", part.tp, record.offset, delay)
                 await self._commit(part)
@@ -404,6 +440,7 @@ class PartitionedConsumer(ConsumerRebalanceListener):
             part = self.partitions.pop(tp, None)
             if part is not None:
                 await self._stop_partition(part)
+            self._forget_gauges(tp)
         if revoked:
             log.info("partitions revoked: %s", sorted((tp.topic, tp.partition) for tp in revoked))
 
@@ -476,6 +513,7 @@ async def main(settings: Settings | None = None) -> None:
     try:
         await start_client(main_consumer)
         await start_client(retry_consumer)
+        metrics.serve(settings.metrics_port)
         log.info("consumer %s started (erp=%s, queue=%d/partition)", settings.consumer_name,
                  settings.erp_url or "off", settings.consumer_queue_size)
         await asyncio.gather(*(r.run(stop, settings.consumer_shutdown_grace_s) for r in runners))

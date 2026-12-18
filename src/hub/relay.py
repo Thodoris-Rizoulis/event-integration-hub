@@ -29,6 +29,8 @@ from aiokafka import AIOKafkaProducer
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 
+from hub import metrics
+from hub.backpressure import Limits, OutboxMonitor
 from hub.config import Settings, get_settings
 from hub.db import create_pool
 from hub.kafka import ensure_topics, start_producer
@@ -36,6 +38,7 @@ from hub.telemetry import (
     context_from_headers,
     current_trace_headers,
     kafka_headers,
+    quiet,
     setup_telemetry,
     shutdown_telemetry,
 )
@@ -50,6 +53,7 @@ class OutboxRow:
     kafka_key: str
     payload: dict[str, Any]
     trace_headers: dict[str, str]
+    waited_s: float = 0.0  # time in the outbox, measured by the DB clock
 
 
 Publisher = Callable[[list[OutboxRow]], Awaitable[None]]
@@ -91,8 +95,18 @@ class Relay:
     async def run_once(self) -> int:
         """Publish one batch. Returns how many rows were published (0 = outbox empty)."""
         started = self.clock()
-        published = await self._publish_batch(self.batch.size)
-        self.batch.update(published, self.clock() - started)
+        try:
+            with quiet():  # no trace for the polling query; the publish spans join each event's own trace
+                published = await self._publish_batch(self.batch.size)
+        except Exception:
+            metrics.RELAY_FAILURES.inc()
+            raise
+        took = self.clock() - started
+        self.batch.update(published, took)
+        metrics.RELAY_BATCH_SIZE.set(self.batch.size)
+        if published:
+            metrics.RELAY_PUBLISHED.inc(published)
+            metrics.RELAY_PUBLISH_SECONDS.observe(took)
         return published
 
     async def _publish_batch(self, limit: int) -> int:
@@ -101,7 +115,8 @@ class Relay:
             async with self.pool.acquire() as conn, conn.transaction():
                 records = await conn.fetch(
                     """
-                    SELECT event_id, kafka_key, payload, trace_headers
+                    SELECT event_id, kafka_key, payload, trace_headers,
+                           extract(epoch FROM now() - created_at)::float8 AS waited_s
                     FROM outbox
                     WHERE published_at IS NULL
                     ORDER BY created_at
@@ -119,6 +134,8 @@ class Relay:
                     "WHERE event_id = ANY($1::uuid[])",
                     [r.event_id for r in rows],
                 )
+            for r in rows:
+                metrics.OUTBOX_DELAY.observe(r.waited_s)
             return len(rows)
         except Exception:
             if rows:
@@ -145,6 +162,20 @@ class Relay:
                 log.info("published %d events (next batch %d)", published, self.batch.size)
             else:
                 await _sleep_or_stop(stop, poll_interval)  # empty outbox: don't hammer the DB
+
+
+async def watch_outbox(pool: asyncpg.Pool, stop: asyncio.Event, every_s: float = 5.0) -> None:
+    """Keep the outbox gauges current (the relay is the one service that always has the outbox in view)."""
+    monitor = OutboxMonitor(pool, Limits(max_backlog=1_000_000, refresh_s=0))
+    while not stop.is_set():
+        try:
+            with quiet():
+                lag = await monitor.lag()
+            metrics.OUTBOX_BACKLOG.set(lag.backlog)
+            metrics.OUTBOX_OLDEST_AGE.set(lag.oldest_age_s)
+        except Exception as exc:
+            log.warning("could not read outbox lag: %r", exc)
+        await _sleep_or_stop(stop, every_s)
 
 
 async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
@@ -194,8 +225,9 @@ async def main(settings: Settings | None = None) -> None:
     try:
         batch = AdaptiveBatch(settings.relay_batch_min, settings.relay_batch_max, settings.relay_target_publish_s)
         relay = Relay(pool, kafka_publisher(producer, settings.topic), batch)
+        metrics.serve(settings.metrics_port)
         log.info("relay started")
-        await relay.run(stop, settings.relay_poll_interval_s)
+        await asyncio.gather(relay.run(stop, settings.relay_poll_interval_s), watch_outbox(pool, stop))
     finally:
         await producer.stop()
         await pool.close()

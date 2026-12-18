@@ -43,7 +43,7 @@ the live Stripe CLI path is wired (compose profile `stripe`) but needs Teo's tes
 is verified with real-shaped, CLI-style signed events. Also added: one worker per partition (partitions processed
 in parallel), compare-and-set poller cursors, `python -m hub.lag`, `hub.send` retries 503s.
 
-## M4: Observability (~3 days)
+## M4: Observability (~3 days) ✅ done 2026-12-18
 
 - Prometheus metrics: ingest rate and duplicates, outbox lag (oldest unpublished age), publish latency, consumer lag
   per partition, processing duration histograms, retries, DLQ count.
@@ -51,6 +51,10 @@ in parallel), compare-and-set poller cursors, `python -m hub.lag`, `hub.send` re
 - Grafana dashboards as code (provisioned JSON), a few alert rules.
 
 **Demo:** Grafana dashboard + a full trace screenshot for the README.
+
+Built as planned: metrics in every service (incl. received → applied latency and per-partition consumer lag),
+exemplars linking latency panels to Jaeger traces, OTel Collector in front of Jaeger (Tempo not added), one
+provisioned dashboard generated from Python, 7 alert rules with `promtool` unit tests. No Alertmanager.
 
 ## M5: Kubernetes (~4 days)
 

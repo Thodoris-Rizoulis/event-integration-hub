@@ -5,6 +5,7 @@ HUB_DATABASE_URL. Uses fresh ids every run, so it can run repeatedly against the
 """
 
 import asyncio
+import time
 import json
 import os
 from uuid import uuid4
@@ -246,3 +247,35 @@ async def test_gmail_and_erp_pollers_feed_the_pipeline():
         assert {"gmail:me", "erp:orders"} <= checkpoints
     finally:
         await conn.close()
+
+
+PROMETHEUS_URL = os.getenv("E2E_PROMETHEUS_URL", "http://localhost:9090")
+
+
+async def prom_query(client: httpx.AsyncClient, query: str) -> float:
+    result = (await client.get("/api/v1/query", params={"query": query})).json()["data"]["result"]
+    return float(result[0]["value"][1]) if result else 0.0
+
+
+async def test_prometheus_scrapes_every_service_counts_events_and_links_traces():
+    async with httpx.AsyncClient(base_url=PROMETHEUS_URL) as prom:
+        targets = (await prom.get("/api/v1/targets")).json()["data"]["activeTargets"]
+        assert {t["labels"]["job"]: t["health"] for t in targets} == {
+            job: "up" for job in ("ingest", "relay", "consumer", "pollers", "otel-collector")}
+        rules = {r["name"] for g in (await prom.get("/api/v1/rules")).json()["data"]["groups"] for r in g["rules"]}
+        assert {"HubServiceDown", "OutboxLagging", "DeadLetters", "PollerStale"} <= rules
+
+        before = await prom_query(prom, 'sum(hub_consumer_events_total{outcome="applied"})')
+        run = uuid4().hex[:8]
+        for i in range(5):
+            assert (await post_stripe(stripe_event(f"evt_{run}_{i}", customer=f"cus_{run}_{i}")))[0].status_code == 202
+        deadline = asyncio.get_running_loop().time() + 30
+        while await prom_query(prom, 'sum(hub_consumer_events_total{outcome="applied"})') < before + 5:
+            assert asyncio.get_running_loop().time() < deadline, "applied counter never moved"
+            await asyncio.sleep(1)
+
+        # Exemplars: latency samples carry the trace id, which is how Grafana jumps to Jaeger.
+        resp = await prom.get("/api/v1/query_exemplars", params={
+            "query": "hub_end_to_end_seconds_bucket", "start": str(int(time.time()) - 300), "end": str(int(time.time()))})
+        exemplars = [e for series in resp.json()["data"] for e in series["exemplars"]]
+        assert exemplars and all(len(e["labels"]["trace_id"]) == 32 for e in exemplars)

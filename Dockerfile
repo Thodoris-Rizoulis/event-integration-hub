@@ -18,5 +18,6 @@ FROM base AS test
 USER root
 RUN uv sync --frozen
 COPY tests ./tests
+COPY deploy ./deploy
 USER hub
 CMD ["pytest", "-v", "-p", "no:cacheprovider"]

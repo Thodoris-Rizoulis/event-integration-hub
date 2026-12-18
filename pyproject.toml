@@ -17,6 +17,8 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.28",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "opentelemetry-instrumentation-asyncpg>=0.49b0",
+    "prometheus-client>=0.21",
+    "opentelemetry-instrumentation-httpx>=0.67b2",
 ]
 
 [dependency-groups]

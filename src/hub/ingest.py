@@ -5,19 +5,23 @@ When the outbox lags (relay or Kafka behind), it sheds load with `503 Retry-Afte
 
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from opentelemetry import trace
+from prometheus_client import REGISTRY
+from prometheus_client.exposition import choose_encoder
 
 from hub.backpressure import Limits, OutboxMonitor
 from hub.config import get_settings
 from hub.db import create_pool
 from hub.events import NORMALIZERS, InvalidWebhook
+from hub.metrics import INGEST_SECONDS, WEBHOOKS
 from hub.outbox import record_webhook
 from hub.signing import DEFAULT_TOLERANCE_S, SIGNATURE_HEADERS, InvalidSignature, verify
-from hub.telemetry import current_trace_headers, setup_telemetry, shutdown_telemetry
+from hub.telemetry import current_trace_headers, quiet, setup_telemetry, shutdown_telemetry
 
 log = logging.getLogger(__name__)
 tracer = trace.get_tracer("hub.ingest")
@@ -50,15 +54,34 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz(request: Request) -> dict:
-        async with request.app.state.pool.acquire() as conn:
-            await conn.fetchval("SELECT 1")
+        with quiet():
+            async with request.app.state.pool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    async def metrics(request: Request) -> Response:
+        # OpenMetrics when Prometheus asks for it (needed for exemplars), classic text format otherwise
+        encoder, content_type = choose_encoder(request.headers.get("accept", ""))
+        return Response(encoder(REGISTRY), media_type=content_type)
 
     @app.post("/webhooks/{source}")
     async def receive_webhook(source: str, request: Request) -> JSONResponse:
-        normalize = NORMALIZERS.get(source)
-        if normalize is None:
+        if source not in NORMALIZERS:
+            WEBHOOKS.labels("unknown", "unknown_source").inc()  # don't let arbitrary paths create label values
             raise HTTPException(404, f"unknown source: {source}")
+        started = time.perf_counter()
+        try:
+            response = await handle(source, request)
+        except HTTPException as exc:
+            WEBHOOKS.labels(source, "invalid_signature" if exc.status_code == 401 else "invalid").inc()
+            raise
+        finally:
+            INGEST_SECONDS.labels(source).observe(time.perf_counter() - started)
+        return response
+
+    async def handle(source: str, request: Request) -> JSONResponse:
+        normalize = NORMALIZERS[source]
         raw = await request.body()
         secret = secrets.get(source)
         if secret:
@@ -71,6 +94,7 @@ def create_app(
         if monitor is not None and (lag := await monitor.overloaded()):
             log.warning("shedding %s webhook: outbox backlog %d, oldest %.1fs", source, lag.backlog, lag.oldest_age_s)
             trace.get_current_span().set_attribute("ingest.shed", True)
+            WEBHOOKS.labels(source, "shed").inc()
             return JSONResponse(
                 {"error": "backpressure", "backlog": lag.backlog, "oldest_age_s": round(lag.oldest_age_s, 1)},
                 status_code=503,
@@ -95,6 +119,7 @@ def create_app(
 
         is_new = await record_webhook(request.app.state.pool, event, headers, body, current_trace_headers())
         span.set_attribute("event.duplicate", not is_new)
+        WEBHOOKS.labels(source, "accepted" if is_new else "duplicate").inc()
         # 202: accepted for async processing. 200 on a duplicate: the sender should stop retrying either way.
         return JSONResponse(
             {"event_id": str(event.event_id), "duplicate": not is_new},
@@ -123,6 +148,6 @@ def build() -> FastAPI:
     )
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz")
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,metrics")
     app.router.on_shutdown.append(shutdown_telemetry)
     return app

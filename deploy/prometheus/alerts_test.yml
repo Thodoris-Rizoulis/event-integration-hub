@@ -1,0 +1,48 @@
+# promtool test rules (see README): alert rules tested against synthetic series.
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="consumer", instance="consumer:9100"}'
+        values: "1 1 0 0 0"
+      - series: "hub_outbox_oldest_age_seconds"
+        values: "0 5 45 60 90"
+      - series: 'hub_dlq_messages_total{error_type="TransientError"}'
+        values: "0 0 0 1 1"
+      - series: 'hub_poller_last_success_timestamp_seconds{poller="gmail:me"}'
+        values: "0 60 60 60 60 60"  # last good poll at t=60s
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubServiceDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: HubServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: consumer, instance: "consumer:9100" }
+            exp_annotations: { summary: "consumer is not answering /metrics" }
+      - eval_time: 2m
+        alertname: OutboxLagging
+        exp_alerts: []  # above 30 s, but not yet for 1m
+      - eval_time: 3m
+        alertname: OutboxLagging
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "Oldest unpublished outbox row is 1m 0s old (relay or Kafka behind)" }
+      - eval_time: 4m
+        alertname: DeadLetters
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "1 message(s) went to the DLQ in the last 10 minutes (python -m hub.dlq list)" }
+      - eval_time: 1m
+        alertname: PollerStale
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PollerStale
+        exp_alerts: []  # stale since 4m (180 s > 120 s), not yet for 1m
+      - eval_time: 5m
+        alertname: PollerStale
+        exp_alerts:
+          - exp_labels: { severity: warning, poller: "gmail:me" }
+            exp_annotations: { summary: "gmail:me has not polled successfully for 4m 0s" }

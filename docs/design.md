@@ -32,7 +32,8 @@ fully observable, running on Kubernetes.
  └──────────────┘                                └──────────────┘
 
  Traces: ingest (or a poll) → relay → consumer share one trace (W3C traceparent stored in the outbox row,
- copied into Kafka headers). Exported over OTLP to Jaeger (later: OTel Collector → Tempo/Jaeger).
+ copied into Kafka headers). Exported over OTLP to the OTel Collector, which forwards to Jaeger.
+ Metrics: every service exposes /metrics; Prometheus scrapes, Grafana shows (milestone 4).
 ```
 
 All services (ingest, relay, consumer, pollers, mocks) are one Python package (`hub`) and one Docker image with different commands.
@@ -46,7 +47,8 @@ All services (ingest, relay, consumer, pollers, mocks) are one Python package (`
 | Outbox → broker | **Python polling relay** with `FOR UPDATE SKIP LOCKED` | Our own code (asyncio, batching, backpressure), safe with several replicas. Debezium/CDC is more config than code and much heavier. |
 | DB access | `asyncpg`, plain SQL | No ORM magic; the SQL is the point of the project. |
 | Schema migrations | `src/hub/schema.sql` (idempotent DDL), applied by a one-shot `migrate` service | Enough for now; move to Alembic if the schema starts changing. |
-| Tracing | OpenTelemetry SDK, OTLP/HTTP exporter, Jaeger v2 in compose | Prometheus + Grafana come in milestone 4. |
+| Tracing | OpenTelemetry SDK, OTLP/HTTP → OTel Collector → Jaeger v2 | Collector decouples services from the backend. |
+| Metrics | prometheus-client, Prometheus scrape, Grafana | Pull model, standard; exemplars link metrics to traces. |
 
 ## Event envelope (v1)
 
@@ -168,7 +170,8 @@ nothing stored. Secrets come from `HUB_STRIPE_WEBHOOK_SECRET` / `HUB_GENERIC_WEB
   neither skipped nor repeated (a plain `updated_at > cursor` would skip them). One event per order version
   (`order:<id>:v<version>`). A poller sees *state*, not a change log: two updates between polls give one event.
   Events from the ERP are never synced back to it.
-- Each poll is one trace (`<poller> poll`), carried through the outbox to the relay and the consumer.
+- Each page that brings events is one trace (`<poller> page`), carried through the outbox to the relay and the
+  consumer. Polls that find nothing record no spans (milestone 4: background chatter is suppressed).
 
 ## Backpressure (milestone 3)
 
@@ -200,6 +203,45 @@ ignored. Objects without an id (e.g. `balance`) use the object type as subject. 
 `stripe/stripe-cli` with `listen --forward-to http://ingest:8000/webhooks/stripe`; it needs a **test-mode** key in
 `.env` (`STRIPE_API_KEY`) and the printed `whsec_…` as `STRIPE_WEBHOOK_SECRET`.
 
+## Observability (milestone 4)
+
+```
+ ingest / relay / consumer / pollers ──OTLP──▶ OTel Collector ──OTLP──▶ Jaeger        (traces)
+        │ /metrics (Prometheus, OpenMetrics)       │ :8888 own metrics
+        ▼                                           ▼
+   Prometheus (scrape 5 s, alert rules, exemplar storage) ──▶ Grafana (provisioned dashboard + datasources)
+```
+
+- **Metrics** (`src/hub/metrics.py`, prometheus-client): the ingest serves `/metrics` on its API port; relay,
+  consumer and pollers on `HUB_METRICS_PORT` (9100).
+
+  | Area | Metrics |
+  |---|---|
+  | Ingest | `hub_webhooks_total{source,outcome}` (accepted, duplicate, invalid_signature, invalid, unknown_source, shed), `hub_ingest_request_seconds` |
+  | Outbox / relay | `hub_outbox_backlog`, `hub_outbox_oldest_age_seconds` (read by the relay every 5 s), `hub_outbox_publish_delay_seconds` (DB clock), `hub_relay_published_total`, `hub_relay_publish_seconds`, `hub_relay_batch_size`, `hub_relay_publish_failures_total` |
+  | Consumer | `hub_consumer_events_total{topic,outcome}`, `hub_consumer_process_seconds`, `hub_end_to_end_seconds{source}` (received → applied), `hub_consumer_lag{topic,partition}` (high watermark − next offset), `hub_consumer_queue_depth`, `hub_consumer_paused`, `hub_consumer_pauses_total`, `hub_consumer_in_place_retries_total`, `hub_dlq_messages_total{error_type}`, `hub_consumer_infra_errors_total` |
+  | Downstream | `hub_erp_request_seconds{outcome}` |
+  | Pollers | `hub_poller_polls_total{poller,outcome}`, `hub_poller_events_total`, `hub_poller_last_success_timestamp_seconds` |
+
+  Labels stay low-cardinality (no event ids; unknown webhook sources share one label value). Partition gauges are
+  removed when a partition is revoked.
+- **Exemplars:** the processing, end-to-end and ERP histograms attach the current `trace_id`. Prometheus keeps them
+  (`--enable-feature=exemplar-storage`, OpenMetrics scrape); the Grafana Prometheus datasource maps `trace_id` to
+  the Jaeger datasource, so a dot on a latency panel opens that event's trace.
+- **OTel Collector** in front of Jaeger: services only know `otel-collector:4318`; memory limiter + exporter-level
+  batching/queue. Moving to Tempo or adding a backend is a collector config change. Its own span counters are
+  scraped too (accepted / refused / sent).
+- **Trace hygiene:** outgoing httpx calls are traced (ERP, Gmail) and the mock ERP traces its server side, so the
+  downstream call shows in the event's trace. Background work (the relay's outbox poll, lag checks, empty polls,
+  health checks, the ERP's `/orders` feed) runs under `suppress_instrumentation` or is excluded, so Jaeger holds
+  event traces instead of a root trace every few hundred milliseconds.
+- **Dashboard as code:** `deploy/grafana/build_dashboard.py` generates `deploy/grafana/dashboards/event-hub.json`,
+  provisioned read-only. Tests check that the JSON matches the generator, panels don't overlap, and every metric a
+  panel or alert queries is one the services export.
+- **Alerts** (`deploy/prometheus/alerts.yml`): HubServiceDown, OutboxLagging, ConsumerLagHigh, DeadLetters,
+  IngestSheddingLoad, PollerStale, EndToEndLatencyHigh; unit-tested with `promtool test rules`. No Alertmanager
+  (routing is out of scope locally): alerts show in Prometheus and Grafana.
+
 ## Repo layout
 
 ```
@@ -216,6 +258,7 @@ src/hub/
   pollers.py       Gmail + ERP order pollers, checkpoints
   gmail_mock.py    Gmail-shaped mock API
   lag.py           CLI: outbox + consumer lag
+  metrics.py       Prometheus metrics + exemplar helper
   errors.py        failure classes (transient / permanent)
   signing.py       webhook HMAC signatures
   send.py          CLI: sign + post a webhook
@@ -225,7 +268,9 @@ src/hub/
   kafka.py         producer/consumer/topic helpers
   telemetry.py     OpenTelemetry setup + context propagation helpers
 tests/             pytest + pytest-asyncio (DB-backed; e2e against the running stack)
-docs/              design.md, milestones.md
+docs/              design.md, milestones.md, img/ (screenshots)
+deploy/            otel-collector.yaml, prometheus/ (config, alerts, alert tests), grafana/ (provisioning,
+                   dashboard generator + JSON)
 Dockerfile, docker-compose.yml, .env.example
 deploy/helm/       (milestone 5)
 loadtest/          (milestone 6)

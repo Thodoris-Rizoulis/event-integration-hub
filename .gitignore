@@ -8,3 +8,4 @@ __pycache__/
 kubeconfig*
 *.key
 *.pem
+.playwright-mcp/

@@ -9,6 +9,12 @@ from collections.abc import Mapping
 
 from opentelemetry import propagate, trace
 from opentelemetry.context import Context
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+
+# Background chatter (health checks, the relay's polling query, quiet polls) would otherwise create a root
+# trace every few hundred ms. Inside `quiet()`, auto-instrumentation (asyncpg, httpx) records nothing; spans we
+# start explicitly from an event's context are unaffected.
+quiet = suppress_instrumentation
 
 log = logging.getLogger(__name__)
 _configured = False
@@ -33,6 +39,10 @@ def setup_telemetry(service_name: str) -> None:
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(provider)
     AsyncPGInstrumentor().instrument()
+    # Outgoing HTTP (ERP, Gmail): a client span per call, and traceparent sent along.
+    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+    HTTPXClientInstrumentor().instrument()
     log.info("tracing enabled for %s", service_name)
 
 

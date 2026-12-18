@@ -40,9 +40,11 @@ class Faults(BaseModel):
 class GmailState:
     faults: Faults
     email: str = "demo@example.com"
-    history_id: int = 1000
+    # Start from the clock, so a restarted mock never hands out a historyId a poller has already passed
+    # (real Gmail history ids only grow).
+    history_id: int = field(default_factory=lambda: int(time.time()))
     oldest_history_id: int = 1  # history before this is gone (startHistoryId older -> 404)
-    next_message: int = 0x18C0000000000000
+    next_message: int = field(default_factory=lambda: time.time_ns() // 1000)
     messages: dict[str, dict[str, Any]] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     requests: int = 0

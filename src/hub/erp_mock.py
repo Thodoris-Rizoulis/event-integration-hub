@@ -16,6 +16,7 @@ State is in memory: the mock runs as a single replica.
 import asyncio
 import os
 import random
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -53,7 +54,7 @@ class ErpState:
     applies: dict[str, int] = field(default_factory=dict)  # idempotency key -> times applied (must stay 1)
     requests: int = 0
     orders: dict[str, dict[str, Any]] = field(default_factory=dict)
-    next_order: int = 1000
+    next_order: int = field(default_factory=lambda: int(time.time()))  # restart-safe ids (no reuse)
 
 
 def create_app(faults: Faults | None = None) -> FastAPI:
@@ -199,3 +200,16 @@ def create_app(faults: Faults | None = None) -> FastAPI:
 
 
 app = create_app()
+
+
+def build() -> FastAPI:
+    """uvicorn --factory entry point: the mock with tracing, so the downstream side shows up in the trace."""
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+    from hub.telemetry import setup_telemetry
+
+    setup_telemetry("erp-mock")
+    traced = create_app()
+    # /orders is the poller's feed, read every few seconds: tracing it would add a root trace per poll.
+    FastAPIInstrumentor.instrument_app(traced, excluded_urls="healthz,admin,orders")
+    return traced

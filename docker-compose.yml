@@ -6,7 +6,7 @@ x-hub: &hub
   environment: &hub-env
     HUB_DATABASE_URL: postgresql://hub:${POSTGRES_PASSWORD:-hub}@postgres:5432/hub
     HUB_KAFKA_BOOTSTRAP: kafka:9092
-    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     # Local-dev placeholders, not real secrets. Override in .env.
     HUB_STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_local_dev_only}
     HUB_GENERIC_WEBHOOK_SECRET: ${GENERIC_WEBHOOK_SECRET:-generic_local_dev_only}
@@ -60,14 +60,47 @@ services:
 
   jaeger:
     image: jaegertracing/jaeger:2.11.0
-    ports: ["16686:16686"]   # UI; OTLP 4317/4318 stay inside the network
+    ports: ["16686:16686"]   # UI; receives OTLP from the collector inside the network
+
+  # Services -> OTLP -> collector (batch, memory limit) -> Jaeger
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+    depends_on: [jaeger]
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --enable-feature=exemplar-storage   # keep trace ids attached to histogram samples
+      - --storage.tsdb.retention.time=2d
+    volumes: ["./deploy/prometheus:/etc/prometheus:ro"]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"        # local dev: dashboards readable without login
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}   # local dev only
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/event-hub.json
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, jaeger]
 
   # Mock downstream ERP with fault injection (POST localhost:8080/admin/faults)
   erp-mock:
     <<: *hub
-    command: ["uvicorn", "hub.erp_mock:app", "--host", "0.0.0.0", "--port", "8080"]
+    command: ["uvicorn", "hub.erp_mock:build", "--factory", "--host", "0.0.0.0", "--port", "8080"]
     ports: ["8080:8080"]
     environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       ERP_LATENCY_MS: ${ERP_LATENCY_MS:-20}
       ERP_FAILURE_RATE: ${ERP_FAILURE_RATE:-0}
     healthcheck:
@@ -155,6 +188,7 @@ services:
       E2E_BASE_URL: http://ingest:8000
       E2E_ERP_URL: http://erp-mock:8080
       E2E_GMAIL_URL: http://gmail-mock:8081
+      E2E_PROMETHEUS_URL: http://prometheus:9090
       OTEL_SDK_DISABLED: "true"
     depends_on:
       postgres: { condition: service_healthy }
@@ -163,6 +197,7 @@ services:
       gmail-mock: { condition: service_healthy }
       consumer: { condition: service_started }
       pollers: { condition: service_started }
+      prometheus: { condition: service_started }
 
 volumes:
   pgdata:

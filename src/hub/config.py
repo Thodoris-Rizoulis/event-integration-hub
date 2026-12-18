@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="HUB_", env_file=".env", extra="ignore")
 
+    metrics_port: int = 9100  # /metrics for relay, consumer, pollers (the ingest serves it on its own port)
     database_url: str = "postgresql://hub:hub@localhost:5433/hub"
     kafka_bootstrap: str = "localhost:29092"
     topic: str = "events.v1"

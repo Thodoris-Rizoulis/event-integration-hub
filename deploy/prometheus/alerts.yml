@@ -1,0 +1,52 @@
+# Alert rules (evaluated by Prometheus; visible at localhost:9090/alerts and in Grafana).
+# No Alertmanager in compose: routing to email/Slack is out of scope for local dev.
+groups:
+  - name: event-hub
+    rules:
+      - alert: HubServiceDown
+        expr: up{job=~"ingest|relay|consumer|pollers"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is not answering /metrics"
+
+      - alert: OutboxLagging
+        expr: hub_outbox_oldest_age_seconds > 30
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Oldest unpublished outbox row is {{ $value | humanizeDuration }} old (relay or Kafka behind)"
+
+      - alert: ConsumerLagHigh
+        expr: sum by (topic) (hub_consumer_lag) > 1000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Consumer lag on {{ $labels.topic }} is {{ $value }} records"
+
+      - alert: DeadLetters
+        expr: sum(increase(hub_dlq_messages_total[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanize }} message(s) went to the DLQ in the last 10 minutes (python -m hub.dlq list)"
+
+      - alert: IngestSheddingLoad
+        expr: sum(rate(hub_webhooks_total{outcome="shed"}[5m])) > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Ingest answers 503 (outbox backpressure)"
+
+      - alert: PollerStale
+        expr: time() - hub_poller_last_success_timestamp_seconds > 120
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.poller }} has not polled successfully for {{ $value | humanizeDuration }}"
+
+      - alert: EndToEndLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(hub_end_to_end_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 received-to-applied latency is {{ $value | humanizeDuration }}"
